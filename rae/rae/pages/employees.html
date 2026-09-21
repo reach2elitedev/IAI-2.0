@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Employees — RAE</title>
+<link rel="stylesheet" href="../css/base.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="rail" id="rail-mount"></aside>
+  <div class="main">
+    <header class="topbar" id="topbar-mount"></header>
+    <main class="content">
+
+      <div class="page-head">
+        <div>
+          <h1>Employees</h1>
+          <p class="desc">86 people across 6 departments</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost">Org chart</button>
+          <button class="btn btn-primary">Add employee</button>
+        </div>
+      </div>
+
+      <div class="grid grid-4">
+        <div class="stat"><div class="label">Headcount</div><div class="value">86</div></div>
+        <div class="stat"><div class="label">Open requisitions</div><div class="value">5</div></div>
+        <div class="stat"><div class="label">Avg. tenure</div><div class="value">2.4y</div></div>
+        <div class="stat"><div class="label">Attrition, 12mo</div><div class="value">6.1%</div></div>
+      </div>
+
+      <div class="panel mt-24">
+        <div class="panel-head">
+          <div class="flex gap-10">
+            <input type="search" id="empSearch" placeholder="Search employees…" style="width:240px;" />
+            <select id="deptFilter" style="width:180px;">
+              <option value="all">All departments</option>
+              <option>Engineering</option>
+              <option>Sales</option>
+              <option>Finance</option>
+              <option>Operations</option>
+              <option>People</option>
+              <option>Support</option>
+            </select>
+          </div>
+          <span class="hint" id="empCount"></span>
+        </div>
+        <div class="scroll-x">
+          <table class="table">
+            <thead><tr><th>Name</th><th>Role</th><th>Department</th><th>Manager</th><th>Status</th><th>Start date</th></tr></thead>
+            <tbody id="empBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+
+<script src="../js/shell.js"></script>
+<script>
+  RAE.mount('employees', { title: 'Employees' });
+
+  const employees = [
+    { name: 'Diego Okafor', role: 'VP Sales', dept: 'Sales', manager: 'Elena Marsh', status: 'Active', start: '2022-03-14' },
+    { name: 'Sarah Lin', role: 'Account Executive', dept: 'Sales', manager: 'Diego Okafor', status: 'Active', start: '2023-01-09' },
+    { name: 'Marcus Reyes', role: 'Account Executive', dept: 'Sales', manager: 'Diego Okafor', status: 'Active', start: '2023-06-19' },
+    { name: 'Anya Petrova', role: 'Customer Success Lead', dept: 'Sales', manager: 'Diego Okafor', status: 'Active', start: '2021-11-02' },
+    { name: 'James Whitaker', role: 'Staff Engineer', dept: 'Engineering', manager: 'Priya Nair', status: 'Active', start: '2020-08-24' },
+    { name: 'Priya Nair', role: 'VP Engineering', dept: 'Engineering', manager: 'Elena Marsh', status: 'Active', start: '2019-05-13' },
+    { name: 'Tom Beckett', role: 'Controller', dept: 'Finance', manager: 'Elena Marsh', status: 'Active', start: '2022-09-01' },
+    { name: 'Nadia Farouk', role: 'Recruiter', dept: 'People', manager: 'Elena Marsh', status: 'On leave', start: '2021-02-15' },
+    { name: 'Owen Blackwood', role: 'Support Lead', dept: 'Support', manager: 'Anya Petrova', status: 'Active', start: '2023-10-30' },
+    { name: 'Grace Lundy', role: 'Ops Manager', dept: 'Operations', manager: 'Elena Marsh', status: 'Active', start: '2020-01-20' },
+  ];
+
+  const body = document.getElementById('empBody');
+  const search = document.getElementById('empSearch');
+  const dept = document.getElementById('deptFilter');
+  const count = document.getElementById('empCount');
+
+  function initials(n){ return n.split(' ').map(w=>w[0]).slice(0,2).join(''); }
+
+  function render(){
+    const q = search.value.toLowerCase();
+    const d = dept.value;
+    const rows = employees.filter(e => e.name.toLowerCase().includes(q) && (d==='all' || e.dept===d));
+    count.textContent = `${rows.length} of ${employees.length}`;
+    body.innerHTML = rows.map(e => `
+      <tr>
+        <td><div class="flex gap-10"><span class="avatar-sm">${initials(e.name)}</span>${e.name}</div></td>
+        <td class="muted">${e.role}</td>
+        <td class="muted">${e.dept}</td>
+        <td class="muted">${e.manager}</td>
+        <td><span class="badge ${e.status==='Active'?'green':'brass'}">${e.status}</span></td>
+        <td class="muted mono">${e.start}</td>
+      </tr>
+    `).join('') || `<tr><td colspan="6"><div class="empty"><h4>No employees match</h4><p>Adjust your search or filter.</p></div></td></tr>`;
+  }
+  search.addEventListener('input', render);
+  dept.addEventListener('change', render);
+  render();
+</script>
+</body>
+</html>

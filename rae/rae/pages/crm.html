@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>CRM — RAE</title>
+<link rel="stylesheet" href="../css/base.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="rail" id="rail-mount"></aside>
+  <div class="main">
+    <header class="topbar" id="topbar-mount"></header>
+    <main class="content">
+
+      <div class="page-head">
+        <div>
+          <h1>Customers</h1>
+          <p class="desc">1,204 active accounts · 3 flagged for churn risk</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost">Import</button>
+          <button class="btn btn-primary" id="newCustomerBtn">New customer</button>
+        </div>
+      </div>
+
+      <div class="grid grid-4">
+        <div class="stat"><div class="label">Total customers</div><div class="value">1,204</div></div>
+        <div class="stat"><div class="label">New this month</div><div class="value">38</div></div>
+        <div class="stat"><div class="label">At risk</div><div class="value" style="color:var(--red);">17</div></div>
+        <div class="stat"><div class="label">Avg. lifetime value</div><div class="value">$18.4K</div></div>
+      </div>
+
+      <div class="panel mt-24">
+        <div class="panel-head">
+          <div class="flex gap-10">
+            <input type="search" id="crmSearch" placeholder="Search customers…" style="width:240px;" />
+            <select id="riskFilter" style="width:160px;">
+              <option value="all">All risk levels</option>
+              <option value="HIGH">High risk</option>
+              <option value="MEDIUM">Medium risk</option>
+              <option value="LOW">Low risk</option>
+            </select>
+          </div>
+          <span class="hint" id="rowCount"></span>
+        </div>
+        <div class="scroll-x">
+          <table class="table">
+            <thead>
+              <tr><th>Account</th><th>Owner</th><th>Plan</th><th>MRR</th><th>Last contact</th><th>Risk</th><th></th></tr>
+            </thead>
+            <tbody id="crmBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+
+<script src="../js/shell.js"></script>
+<script>
+  RAE.mount('crm', { title: 'CRM' });
+
+  const customers = [
+    { name: 'Meridian Foods', owner: 'D. Okafor', plan: 'Enterprise', mrr: 12400, last: '68 days ago', risk: 'HIGH' },
+    { name: 'Halstead Group', owner: 'S. Lin', plan: 'Enterprise', mrr: 9800, last: '61 days ago', risk: 'HIGH' },
+    { name: 'Oakview Retail', owner: 'M. Reyes', plan: 'Growth', mrr: 4200, last: '34 days ago', risk: 'MEDIUM' },
+    { name: 'Brightline Logistics', owner: 'D. Okafor', plan: 'Growth', mrr: 5100, last: '5 days ago', risk: 'LOW' },
+    { name: 'Fenwick & Co.', owner: 'A. Petrova', plan: 'Enterprise', mrr: 15200, last: '2 days ago', risk: 'LOW' },
+    { name: 'Cascade Health', owner: 'S. Lin', plan: 'Growth', mrr: 3300, last: '12 days ago', risk: 'LOW' },
+    { name: 'Ironclad Freight', owner: 'M. Reyes', plan: 'Starter', mrr: 900, last: '44 days ago', risk: 'MEDIUM' },
+    { name: 'Northwind Capital', owner: 'A. Petrova', plan: 'Enterprise', mrr: 18700, last: '1 day ago', risk: 'LOW' },
+  ];
+
+  const body = document.getElementById('crmBody');
+  const search = document.getElementById('crmSearch');
+  const riskFilter = document.getElementById('riskFilter');
+  const rowCount = document.getElementById('rowCount');
+
+  function initials(name){ return name.split(' ').map(w=>w[0]).slice(0,2).join('').toUpperCase(); }
+
+  function render(){
+    const q = search.value.toLowerCase();
+    const risk = riskFilter.value;
+    const rows = customers.filter(c =>
+      c.name.toLowerCase().includes(q) && (risk === 'all' || c.risk === risk)
+    );
+    rowCount.textContent = `${rows.length} of ${customers.length}`;
+    body.innerHTML = rows.map(c => `
+      <tr>
+        <td>
+          <div class="flex gap-10">
+            <span class="avatar-sm">${initials(c.name)}</span>
+            <span>${c.name}</span>
+          </div>
+        </td>
+        <td class="muted">${c.owner}</td>
+        <td class="muted">${c.plan}</td>
+        <td class="num">$${c.mrr.toLocaleString()}</td>
+        <td class="muted">${c.last}</td>
+        <td><span class="badge ${c.risk==='HIGH'?'red':c.risk==='MEDIUM'?'brass':'green'}">${c.risk}</span></td>
+        <td><button class="btn btn-ghost btn-sm">Open</button></td>
+      </tr>
+    `).join('') || `<tr><td colspan="7"><div class="empty"><h4>No customers match</h4><p>Try a different search or filter.</p></div></td></tr>`;
+  }
+
+  search.addEventListener('input', render);
+  riskFilter.addEventListener('change', render);
+  render();
+</script>
+</body>
+</html>

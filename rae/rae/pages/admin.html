@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Admin & Billing — RAE</title>
+<link rel="stylesheet" href="../css/base.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="rail" id="rail-mount"></aside>
+  <div class="main">
+    <header class="topbar" id="topbar-mount"></header>
+    <main class="content">
+
+      <div class="page-head">
+        <div>
+          <h1>Admin & billing</h1>
+          <p class="desc">Organization users, plan and AI usage</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-primary">Invite user</button>
+        </div>
+      </div>
+
+      <div class="grid grid-3">
+        <div class="panel">
+          <div class="panel-head"><h3>Current plan</h3></div>
+          <div class="panel-body">
+            <div style="font-family:var(--serif); font-size:22px;">Enterprise</div>
+            <p class="muted mt-8">$2,400/mo · billed annually · renews Jan 14, 2027</p>
+            <button class="btn btn-ghost btn-sm mt-16">Manage plan</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>Seats</h3></div>
+          <div class="panel-body">
+            <div class="value" style="font-family:var(--serif); font-size:22px;">14 / 25</div>
+            <div class="bar-track mt-16"><div class="bar-fill" style="width:56%;"></div></div>
+            <p class="muted mt-8" style="font-size:12px;">11 seats available</p>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>AI usage, this cycle</h3></div>
+          <div class="panel-body">
+            <div style="font-family:var(--serif); font-size:22px;">842K <span style="font-size:14px; color:var(--muted);">/ 1.2M tokens</span></div>
+            <div class="bar-track mt-16"><div class="bar-fill" style="width:70%;"></div></div>
+            <p class="muted mt-8" style="font-size:12px;">Resets Oct 1</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel mt-24">
+        <div class="panel-head"><h3>Users</h3></div>
+        <div class="scroll-x">
+          <table class="table">
+            <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Last active</th><th></th></tr></thead>
+            <tbody id="userBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel mt-24">
+        <div class="panel-head"><h3>Billing history</h3></div>
+        <div class="scroll-x">
+          <table class="table">
+            <thead><tr><th>Invoice</th><th>Date</th><th>Amount</th><th>Status</th><th></th></tr></thead>
+            <tbody id="billBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+
+<script src="../js/shell.js"></script>
+<script>
+  RAE.mount('admin', { title: 'Admin & Billing' });
+
+  const users = [
+    { name: 'Elena Marsh', email: 'elena.marsh@fenwickco.com', role: 'Owner', status: 'Active', last: 'Now' },
+    { name: 'Diego Okafor', email: 'diego.okafor@fenwickco.com', role: 'Admin', status: 'Active', last: '12m ago' },
+    { name: 'Sarah Lin', email: 'sarah.lin@fenwickco.com', role: 'Member', status: 'Active', last: '2h ago' },
+    { name: 'Tom Beckett', email: 'tom.beckett@fenwickco.com', role: 'Member', status: 'Active', last: '1d ago' },
+    { name: 'Nadia Farouk', email: 'nadia.farouk@fenwickco.com', role: 'Member', status: 'Invited', last: '—' },
+  ];
+  document.getElementById('userBody').innerHTML = users.map(u => `
+    <tr>
+      <td>${u.name}</td>
+      <td class="muted">${u.email}</td>
+      <td class="muted">${u.role}</td>
+      <td><span class="badge ${u.status==='Active'?'green':'brass'}">${u.status}</span></td>
+      <td class="muted">${u.last}</td>
+      <td><button class="btn btn-ghost btn-sm">Manage</button></td>
+    </tr>
+  `).join('');
+
+  const bills = [
+    { id: 'BILL-0091', date: '2026-09-01', amount: 2400, status: 'Paid' },
+    { id: 'BILL-0084', date: '2026-08-01', amount: 2400, status: 'Paid' },
+    { id: 'BILL-0077', date: '2026-07-01', amount: 2400, status: 'Paid' },
+  ];
+  document.getElementById('billBody').innerHTML = bills.map(b => `
+    <tr>
+      <td class="mono">${b.id}</td>
+      <td class="muted mono">${b.date}</td>
+      <td class="num">$${b.amount.toLocaleString()}</td>
+      <td><span class="badge green">${b.status}</span></td>
+      <td><button class="btn btn-ghost btn-sm">Download</button></td>
+    </tr>
+  `).join('');
+</script>
+</body>
+</html>

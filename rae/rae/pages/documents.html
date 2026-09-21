@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Documents — RAE</title>
+<link rel="stylesheet" href="../css/base.css" />
+<style>
+  .dropzone{
+    border: 1px dashed var(--border); border-radius: 6px;
+    padding: 28px; text-align: center; color: var(--muted);
+    transition: border-color .12s ease;
+  }
+  .dropzone.drag{ border-color: var(--brass); color: var(--text); }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="rail" id="rail-mount"></aside>
+  <div class="main">
+    <header class="topbar" id="topbar-mount"></header>
+    <main class="content">
+
+      <div class="page-head">
+        <div>
+          <h1>Documents</h1>
+          <p class="desc">Company knowledge base — RAE reads and cites these when answering</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost">New folder</button>
+          <button class="btn btn-primary">Upload</button>
+        </div>
+      </div>
+
+      <div class="grid grid-3" style="align-items:start;">
+        <div class="grid-span-2">
+          <div class="dropzone" id="dropzone">
+            <div style="font-size:13.5px;">Drag files here, or click to browse</div>
+            <div style="font-size:12px; margin-top:4px; color:var(--muted-2);">PDF, DOCX, XLSX — indexed automatically for semantic search</div>
+          </div>
+
+          <div class="panel mt-24">
+            <div class="panel-head">
+              <div class="flex gap-10">
+                <input type="search" id="docSearch" placeholder="Search documents…" style="width:260px;" />
+              </div>
+              <span class="hint" id="docCount"></span>
+            </div>
+            <div class="scroll-x">
+              <table class="table">
+                <thead><tr><th>Name</th><th>Type</th><th>Owner</th><th>Indexed</th><th>Updated</th></tr></thead>
+                <tbody id="docBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h3>Ask the knowledge base</h3></div>
+          <div class="panel-body">
+            <div class="field">
+              <label>Question</label>
+              <textarea id="ragQ" placeholder="e.g. Which contracts expire in the next 90 days?"></textarea>
+            </div>
+            <button class="btn btn-primary" id="ragAsk" style="width:100%;">Search knowledge base</button>
+            <div id="ragAnswer" class="mt-16" style="font-size:13px; display:none;">
+              <div class="hairline-top" style="padding-top:14px;">
+                <p id="ragText" class="muted"></p>
+                <div id="ragSources" class="mt-16"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+
+<script src="../js/shell.js"></script>
+<script>
+  RAE.mount('documents', { title: 'Documents' });
+
+  const docs = [
+    { name: 'Meridian Foods — Master Services Agreement', type: 'Contract', owner: 'Legal', indexed: true, updated: '2026-06-02' },
+    { name: 'Halstead Group — Renewal Terms 2026', type: 'Contract', owner: 'Legal', indexed: true, updated: '2026-05-18' },
+    { name: 'Q3 Board Deck', type: 'Presentation', owner: 'Elena Marsh', indexed: true, updated: '2026-09-10' },
+    { name: 'Employee Handbook v4', type: 'Policy', owner: 'People', indexed: true, updated: '2026-01-22' },
+    { name: 'Vendor Agreement — CloudBase', type: 'Contract', owner: 'Operations', indexed: false, updated: '2026-09-19' },
+    { name: 'FY26 Budget Model', type: 'Spreadsheet', owner: 'Finance', indexed: true, updated: '2026-08-30' },
+  ];
+
+  const body = document.getElementById('docBody');
+  const search = document.getElementById('docSearch');
+  const count = document.getElementById('docCount');
+
+  function render(){
+    const q = search.value.toLowerCase();
+    const rows = docs.filter(d => d.name.toLowerCase().includes(q));
+    count.textContent = `${rows.length} of ${docs.length}`;
+    body.innerHTML = rows.map(d => `
+      <tr>
+        <td>${d.name}</td>
+        <td class="muted">${d.type}</td>
+        <td class="muted">${d.owner}</td>
+        <td>${d.indexed ? '<span class="badge green">Indexed</span>' : '<span class="badge brass">Processing</span>'}</td>
+        <td class="muted mono">${d.updated}</td>
+      </tr>
+    `).join('');
+  }
+  search.addEventListener('input', render);
+  render();
+
+  const dz = document.getElementById('dropzone');
+  ['dragenter','dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('drag'); }));
+  ['dragleave','drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('drag'); }));
+
+  document.getElementById('ragAsk').addEventListener('click', () => {
+    const q = document.getElementById('ragQ').value.trim();
+    const box = document.getElementById('ragAnswer');
+    if (!q) return;
+    box.style.display = 'block';
+    document.getElementById('ragText').textContent =
+      'Two contracts fall within the next 90 days: Halstead Group (renews Nov 4) and Meridian Foods (renews Nov 22). Both are flagged for executive review given current account risk.';
+    document.getElementById('ragSources').innerHTML = `
+      <div class="badge grey mt-8" style="margin-right:6px;">Halstead Group — Renewal Terms 2026</div>
+      <div class="badge grey mt-8" style="display:inline-flex;">Meridian Foods — MSA</div>
+    `;
+  });
+</script>
+</body>
+</html>

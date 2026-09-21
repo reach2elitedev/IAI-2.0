@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Leads — RAE</title>
+<link rel="stylesheet" href="../css/base.css" />
+<style>
+  .pipeline{ display:grid; grid-template-columns:repeat(4,1fr); gap:14px; }
+  .pcol-head{ font-size:12.5px; color:var(--muted); margin-bottom:10px; display:flex; justify-content:space-between; }
+  .pcard{ background:var(--panel); border:1px solid var(--border); border-radius:6px; padding:12px; margin-bottom:10px; }
+  .pcard .name{ font-size:13.5px; margin-bottom:6px; }
+  .pcard .meta{ font-size:11.5px; color:var(--muted-2); }
+  @media (max-width:880px){ .pipeline{ grid-template-columns:1fr 1fr; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="rail" id="rail-mount"></aside>
+  <div class="main">
+    <header class="topbar" id="topbar-mount"></header>
+    <main class="content">
+
+      <div class="page-head">
+        <div>
+          <h1>Leads</h1>
+          <p class="desc">312 open leads · 24.6% conversion rate this quarter</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost" id="viewToggle">Table view</button>
+          <button class="btn btn-primary">New lead</button>
+        </div>
+      </div>
+
+      <div id="pipelineView" class="pipeline mt-24"></div>
+
+      <div id="tableView" class="panel mt-24" style="display:none;">
+        <div class="panel-head"><h3>All leads</h3><span class="hint">Sorted by score</span></div>
+        <div class="scroll-x">
+          <table class="table">
+            <thead><tr><th>Lead</th><th>Company</th><th>Source</th><th>Score</th><th>Stage</th><th>Owner</th></tr></thead>
+            <tbody id="leadsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+
+<script src="../js/shell.js"></script>
+<script>
+  RAE.mount('leads', { title: 'Leads' });
+
+  const leads = [
+    { name: 'J. Alvarez', company: 'Sundale Manufacturing', source: 'Referral', score: 88, stage: 'New', owner: 'D. Okafor' },
+    { name: 'R. Kim', company: 'Petrov Logistics', source: 'Webinar', score: 76, stage: 'New', owner: 'S. Lin' },
+    { name: 'T. Whitfield', company: 'Ashgrove Retail', source: 'Inbound', score: 91, stage: 'Contacted', owner: 'M. Reyes' },
+    { name: 'C. Nakamura', company: 'Delta Health Systems', source: 'Outbound', score: 54, stage: 'Contacted', owner: 'A. Petrova' },
+    { name: 'L. Fontaine', company: 'Birchwood Capital', source: 'Referral', score: 82, stage: 'Qualified', owner: 'D. Okafor' },
+    { name: 'M. Osei', company: 'Larkspur Foods', source: 'Inbound', score: 67, stage: 'Qualified', owner: 'S. Lin' },
+    { name: 'P. Duarte', company: 'Ironclad Freight', source: 'Outbound', score: 45, stage: 'Proposal', owner: 'M. Reyes' },
+    { name: 'K. Novak', company: 'Fenwick & Co.', source: 'Referral', score: 95, stage: 'Proposal', owner: 'A. Petrova' },
+  ];
+
+  const stages = ['New', 'Contacted', 'Qualified', 'Proposal'];
+  const pipeline = document.getElementById('pipelineView');
+
+  function scoreColor(s){ return s >= 70 ? 'var(--green)' : s >= 45 ? 'var(--brass)' : 'var(--red)'; }
+
+  pipeline.innerHTML = stages.map(stage => {
+    const items = leads.filter(l => l.stage === stage);
+    return `
+      <div>
+        <div class="pcol-head"><span>${stage}</span><span>${items.length}</span></div>
+        ${items.map(l => `
+          <div class="pcard">
+            <div class="name">${l.company}</div>
+            <div class="meta">${l.name} · ${l.source}</div>
+            <div class="flex mt-8" style="justify-content:space-between;">
+              <span class="badge" style="color:${scoreColor(l.score)}; border-color:transparent; padding-left:0;">Score ${l.score}</span>
+              <span class="avatar-sm">${l.owner.split(' ').map(w=>w[0]).join('')}</span>
+            </div>
+          </div>
+        `).join('') || '<div class="muted" style="font-size:12px;">No leads at this stage</div>'}
+      </div>
+    `;
+  }).join('');
+
+  document.getElementById('leadsBody').innerHTML = [...leads].sort((a,b)=>b.score-a.score).map(l => `
+    <tr>
+      <td>${l.name}</td>
+      <td class="muted">${l.company}</td>
+      <td class="muted">${l.source}</td>
+      <td class="num" style="color:${scoreColor(l.score)}">${l.score}</td>
+      <td><span class="badge grey">${l.stage}</span></td>
+      <td class="muted">${l.owner}</td>
+    </tr>
+  `).join('');
+
+  const pv = document.getElementById('pipelineView');
+  const tv = document.getElementById('tableView');
+  const toggle = document.getElementById('viewToggle');
+  let table = false;
+  toggle.addEventListener('click', () => {
+    table = !table;
+    pv.style.display = table ? 'none' : 'grid';
+    tv.style.display = table ? 'block' : 'none';
+    toggle.textContent = table ? 'Pipeline view' : 'Table view';
+  });
+</script>
+</body>
+</html>

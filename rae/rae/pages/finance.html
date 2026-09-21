@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Finance — RAE</title>
+<link rel="stylesheet" href="../css/base.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="rail" id="rail-mount"></aside>
+  <div class="main">
+    <header class="topbar" id="topbar-mount"></header>
+    <main class="content">
+
+      <div class="page-head">
+        <div>
+          <h1>Finance</h1>
+          <p class="desc">Revenue, expenses and invoicing across the business</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost">Export ledger</button>
+          <button class="btn btn-primary">New invoice</button>
+        </div>
+      </div>
+
+      <div class="grid grid-4">
+        <div class="stat"><div class="label">Revenue, MTD</div><div class="value">$1.61M</div><div class="delta up">↑ 8.2%</div></div>
+        <div class="stat"><div class="label">Expenses, MTD</div><div class="value">$940K</div><div class="delta down">↑ 3.1%</div></div>
+        <div class="stat"><div class="label">Outstanding invoices</div><div class="value">$284K</div></div>
+        <div class="stat"><div class="label">Overdue</div><div class="value" style="color:var(--red);">$62K</div></div>
+      </div>
+
+      <div class="panel mt-24">
+        <div class="panel-head"><h3>Revenue vs. expenses — last 6 months</h3><span class="hint">In $000s</span></div>
+        <div class="panel-body">
+          <div id="finChart" class="flex gap-16" style="align-items:flex-end; height:160px;"></div>
+          <div class="flex gap-12 mt-16" style="font-size:12px; color:var(--muted);">
+            <span class="flex gap-8"><span style="width:10px;height:10px;background:var(--brass);border-radius:2px;display:inline-block;"></span>Revenue</span>
+            <span class="flex gap-8"><span style="width:10px;height:10px;background:var(--panel-2);border:1px solid var(--border);border-radius:2px;display:inline-block;"></span>Expenses</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel mt-24">
+        <div class="panel-head">
+          <h3>Invoices</h3>
+          <select id="invFilter" style="width:160px;">
+            <option value="all">All statuses</option>
+            <option value="paid">Paid</option>
+            <option value="pending">Pending</option>
+            <option value="overdue">Overdue</option>
+          </select>
+        </div>
+        <div class="scroll-x">
+          <table class="table">
+            <thead><tr><th>Invoice</th><th>Customer</th><th>Issued</th><th>Due</th><th>Amount</th><th>Status</th></tr></thead>
+            <tbody id="invBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+
+<script src="../js/shell.js"></script>
+<script>
+  RAE.mount('finance', { title: 'Finance' });
+
+  const finData = [
+    { m: 'Apr', rev: 62, exp: 44 }, { m: 'May', rev: 68, exp: 46 }, { m: 'Jun', rev: 74, exp: 50 },
+    { m: 'Jul', rev: 71, exp: 52 }, { m: 'Aug', rev: 84, exp: 55 }, { m: 'Sep', rev: 93, exp: 58 },
+  ];
+  const chart = document.getElementById('finChart');
+  finData.forEach(d => {
+    const col = document.createElement('div');
+    col.style.cssText = 'flex:1; display:flex; flex-direction:column; align-items:center; gap:6px; height:100%; justify-content:flex-end;';
+    col.innerHTML = `
+      <div style="width:100%; display:flex; align-items:flex-end; gap:4px; height:130px;">
+        <div style="flex:1; background:var(--brass); height:${d.rev}%; border-radius:3px 3px 0 0;"></div>
+        <div style="flex:1; background:var(--panel-2); border:1px solid var(--border); height:${d.exp}%; border-radius:3px 3px 0 0;"></div>
+      </div>
+      <span style="font-size:11px; color:var(--muted);">${d.m}</span>
+    `;
+    chart.appendChild(col);
+  });
+
+  const invoices = [
+    { id: 'INV-2381', customer: 'Fenwick & Co.', issued: '2026-09-01', due: '2026-09-30', amount: 15200, status: 'paid' },
+    { id: 'INV-2382', customer: 'Northwind Capital', issued: '2026-09-03', due: '2026-10-03', amount: 18700, status: 'pending' },
+    { id: 'INV-2379', customer: 'Halstead Group', issued: '2026-08-12', due: '2026-09-11', amount: 9800, status: 'overdue' },
+    { id: 'INV-2375', customer: 'Meridian Foods', issued: '2026-08-05', due: '2026-09-04', amount: 12400, status: 'overdue' },
+    { id: 'INV-2370', customer: 'Cascade Health', issued: '2026-08-01', due: '2026-08-31', amount: 3300, status: 'paid' },
+    { id: 'INV-2384', customer: 'Brightline Logistics', issued: '2026-09-14', due: '2026-10-14', amount: 5100, status: 'pending' },
+  ];
+
+  const invBody = document.getElementById('invBody');
+  const invFilter = document.getElementById('invFilter');
+  const badgeClass = { paid: 'green', pending: 'brass', overdue: 'red' };
+
+  function renderInv(){
+    const f = invFilter.value;
+    const rows = invoices.filter(i => f === 'all' || i.status === f);
+    invBody.innerHTML = rows.map(i => `
+      <tr>
+        <td class="mono">${i.id}</td>
+        <td class="muted">${i.customer}</td>
+        <td class="muted mono">${i.issued}</td>
+        <td class="muted mono">${i.due}</td>
+        <td class="num">$${i.amount.toLocaleString()}</td>
+        <td><span class="badge ${badgeClass[i.status]}">${i.status[0].toUpperCase()+i.status.slice(1)}</span></td>
+      </tr>
+    `).join('');
+  }
+  invFilter.addEventListener('change', renderInv);
+  renderInv();
+</script>
+</body>
+</html>

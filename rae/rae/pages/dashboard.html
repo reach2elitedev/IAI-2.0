@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Executive Dashboard — RAE</title>
+<link rel="stylesheet" href="../css/base.css" />
+</head>
+<body>
+<div class="app">
+  <aside class="rail" id="rail-mount"></aside>
+  <div class="main">
+    <header class="topbar" id="topbar-mount"></header>
+    <main class="content">
+
+      <div class="page-head">
+        <div>
+          <h1>Good morning, Elena</h1>
+          <p class="desc">Tuesday, September 22 — 6 agents active, 2 items need your approval</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost">Export summary</button>
+          <button class="btn btn-primary" id="askRaeBtn">Ask RAE</button>
+        </div>
+      </div>
+
+      <div class="grid grid-4">
+        <div class="stat">
+          <div class="label">Revenue, this quarter</div>
+          <div class="value">$4.82M</div>
+          <div class="delta up">↑ 12.4% vs last quarter</div>
+        </div>
+        <div class="stat">
+          <div class="label">Active customers</div>
+          <div class="value">1,204</div>
+          <div class="delta up">↑ 38 this month</div>
+        </div>
+        <div class="stat">
+          <div class="label">Lead conversion</div>
+          <div class="value">24.6%</div>
+          <div class="delta down">↓ 1.1pt vs last month</div>
+        </div>
+        <div class="stat">
+          <div class="label">Headcount</div>
+          <div class="value">86</div>
+          <div class="delta up">↑ 3 hires, 90 days</div>
+        </div>
+      </div>
+
+      <div class="grid grid-3 mt-24" style="align-items:start;">
+        <div class="panel grid-span-2">
+          <div class="panel-head">
+            <h3>Revenue vs. target — last 6 months</h3>
+            <span class="hint">Source: Finance ledger</span>
+          </div>
+          <div class="panel-body">
+            <div id="revChart" class="flex gap-12" style="align-items:flex-end; height:160px;"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h3>Customers at risk</h3>
+            <a href="crm.html" class="hint">View CRM</a>
+          </div>
+          <div class="panel-body" style="padding-top:6px;">
+            <div id="churnList"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid grid-3 mt-24" style="align-items:start;">
+        <div class="panel grid-span-2">
+          <div class="panel-head">
+            <h3>Agent activity</h3>
+            <span class="hint">Live from orchestrator</span>
+          </div>
+          <div class="scroll-x">
+            <table class="table" id="activityTable">
+              <thead><tr><th>Agent</th><th>Action</th><th>Resource</th><th>Status</th><th>Time</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h3>Pending your approval</h3>
+          </div>
+          <div class="panel-body" id="approvals" style="padding-top:6px;"></div>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+
+<script src="../js/shell.js"></script>
+<script>
+  RAE.mount('dashboard', { title: 'Executive Dashboard' });
+
+  document.addEventListener('DOMContentLoaded', () => {
+    const btn = document.getElementById('askRaeBtn');
+    if (btn) btn.innerHTML = RAE.icon('plus') + ' Ask RAE';
+  });
+
+  // Revenue vs target bars (mock)
+  const revData = [
+    { m: 'Apr', actual: 68, target: 72 },
+    { m: 'May', actual: 74, target: 74 },
+    { m: 'Jun', actual: 80, target: 78 },
+    { m: 'Jul', actual: 71, target: 80 },
+    { m: 'Aug', actual: 88, target: 84 },
+    { m: 'Sep', actual: 93, target: 88 },
+  ];
+  const revChart = document.getElementById('revChart');
+  revData.forEach(d => {
+    const col = document.createElement('div');
+    col.style.cssText = 'flex:1; display:flex; flex-direction:column; align-items:center; gap:6px; height:100%; justify-content:flex-end;';
+    col.innerHTML = `
+      <div style="width:100%; display:flex; align-items:flex-end; gap:4px; height:130px;">
+        <div style="flex:1; background:var(--panel-2); border:1px solid var(--border); height:${d.target}%; border-radius:3px 3px 0 0;"></div>
+        <div style="flex:1; background:var(--brass); height:${d.actual}%; border-radius:3px 3px 0 0;"></div>
+      </div>
+      <span style="font-size:11px; color:var(--muted);">${d.m}</span>
+    `;
+    revChart.appendChild(col);
+  });
+
+  // Churn list
+  const churn = [
+    { name: 'Meridian Foods', risk: 'HIGH', score: 82 },
+    { name: 'Halstead Group', risk: 'HIGH', score: 76 },
+    { name: 'Oakview Retail', risk: 'MEDIUM', score: 54 },
+  ];
+  document.getElementById('churnList').innerHTML = churn.map(c => `
+    <div class="flex" style="justify-content:space-between; padding:9px 0; border-bottom:1px solid var(--border);">
+      <div>
+        <div style="font-size:13px;">${c.name}</div>
+        <div class="bar-track mt-8" style="width:120px;"><div class="bar-fill" style="width:${c.score}%; background:${c.risk==='HIGH'?'var(--red)':'var(--brass)'}"></div></div>
+      </div>
+      <span class="badge ${c.risk==='HIGH'?'red':'brass'}">${c.risk}</span>
+    </div>
+  `).join('');
+
+  // Agent activity
+  const activity = [
+    { agent: 'Finance Agent', action: 'Generated invoice', resource: 'INV-2381', status: 'done', time: '4m ago' },
+    { agent: 'Sales Agent', action: 'Scored new lead', resource: 'Lead #4092', status: 'done', time: '11m ago' },
+    { agent: 'Document Agent', action: 'Flagged expiring contract', resource: 'Contract #238', status: 'review', time: '26m ago' },
+    { agent: 'HR Agent', action: 'Drafted offer letter', resource: 'Req #14', status: 'review', time: '41m ago' },
+    { agent: 'Support Agent', action: 'Closed ticket', resource: 'TCK-990', status: 'done', time: '1h ago' },
+  ];
+  document.querySelector('#activityTable tbody').innerHTML = activity.map(a => `
+    <tr>
+      <td>${a.agent}</td>
+      <td class="muted">${a.action}</td>
+      <td class="mono">${a.resource}</td>
+      <td><span class="badge ${a.status==='done'?'green':'brass'}">${a.status==='done'?'Completed':'Needs review'}</span></td>
+      <td class="muted">${a.time}</td>
+    </tr>
+  `).join('');
+
+  // Approvals
+  const approvals = [
+    { title: 'Send renewal email — Halstead Group', by: 'Sales Agent' },
+    { title: 'Approve refund — $1,240', by: 'Finance Agent' },
+  ];
+  document.getElementById('approvals').innerHTML = approvals.map(a => `
+    <div style="padding:10px 0; border-bottom:1px solid var(--border);">
+      <div style="font-size:13px;">${a.title}</div>
+      <div class="muted" style="font-size:11.5px; margin-top:3px;">Proposed by ${a.by}</div>
+      <div class="flex gap-8 mt-8">
+        <button class="btn btn-primary btn-sm">Approve</button>
+        <button class="btn btn-ghost btn-sm">Decline</button>
+      </div>
+    </div>
+  `).join('');
+</script>
+</body>
+</html>

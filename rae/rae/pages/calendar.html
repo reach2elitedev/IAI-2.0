@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Calendar — RAE</title>
+<link rel="stylesheet" href="../css/base.css" />
+<style>
+  .cal-grid{ display:grid; grid-template-columns:repeat(7,1fr); border-top:1px solid var(--border); border-left:1px solid var(--border); }
+  .cal-dow{ padding:10px 12px; font-size:11.5px; color:var(--muted); border-right:1px solid var(--border); border-bottom:1px solid var(--border); }
+  .cal-cell{ min-height:96px; border-right:1px solid var(--border); border-bottom:1px solid var(--border); padding:8px; }
+  .cal-cell.out{ opacity:.35; }
+  .cal-date{ font-size:12px; color:var(--muted); font-family:var(--mono); }
+  .cal-cell.today .cal-date{ color:var(--brass); font-weight:600; }
+  .cal-event{ font-size:11px; padding:3px 6px; border-radius:3px; margin-top:5px; background:var(--panel-2); border:1px solid var(--border); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cal-event.brass{ border-color:rgba(201,155,74,.4); color:var(--brass); }
+  .cal-event.red{ border-color:rgba(179,84,80,.4); color:var(--red); }
+  @media (max-width:880px){ .cal-grid{ grid-template-columns:repeat(7, minmax(70px,1fr)); } }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="rail" id="rail-mount"></aside>
+  <div class="main">
+    <header class="topbar" id="topbar-mount"></header>
+    <main class="content">
+
+      <div class="page-head">
+        <div>
+          <h1>Calendar</h1>
+          <p class="desc">September 2026 — meetings, renewals and agent-scheduled tasks</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost">Sync accounts</button>
+          <button class="btn btn-primary">New event</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h3>September 2026</h3>
+          <div class="flex gap-8"><button class="btn btn-ghost btn-sm">← Aug</button><button class="btn btn-ghost btn-sm">Oct →</button></div>
+        </div>
+        <div class="cal-grid" id="calGrid"></div>
+      </div>
+
+      <div class="grid grid-2 mt-24">
+        <div class="panel">
+          <div class="panel-head"><h3>Today, Sep 22</h3></div>
+          <div class="panel-body" id="todayList"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h3>RAE-scheduled this week</h3></div>
+          <div class="panel-body" id="raeList"></div>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</div>
+
+<script src="../js/shell.js"></script>
+<script>
+  RAE.mount('calendar', { title: 'Calendar' });
+
+  const dows = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  const events = {
+    3: [{t:'Board prep call', c:'brass'}],
+    9: [{t:'Northwind QBR', c:''}],
+    15:[{t:'Weekly brief', c:'brass'}],
+    18:[{t:'Halstead renewal', c:'red'}],
+    22:[{t:'Pipeline review', c:''},{t:'RAE: contract scan', c:'brass'}],
+    24:[{t:'Offer approval', c:'red'}],
+    29:[{t:'Board pack due', c:'brass'}],
+  };
+
+  const grid = document.getElementById('calGrid');
+  grid.innerHTML = dows.map(d => `<div class="cal-dow">${d}</div>`).join('');
+
+  // Sep 2026 starts on Tuesday, 30 days
+  const startOffset = 2; // Sun=0..Tue=2
+  const daysInMonth = 30;
+  const daysInPrev = 31; // August
+
+  for (let i = 0; i < startOffset; i++){
+    const d = daysInPrev - startOffset + 1 + i;
+    grid.innerHTML += `<div class="cal-cell out"><div class="cal-date">${d}</div></div>`;
+  }
+  for (let d = 1; d <= daysInMonth; d++){
+    const isToday = d === 22;
+    const evs = events[d] || [];
+    grid.innerHTML += `
+      <div class="cal-cell ${isToday?'today':''}">
+        <div class="cal-date">${d}</div>
+        ${evs.map(e => `<div class="cal-event ${e.c}">${e.t}</div>`).join('')}
+      </div>`;
+  }
+  const totalCells = startOffset + daysInMonth;
+  const trailing = (7 - (totalCells % 7)) % 7;
+  for (let d = 1; d <= trailing; d++){
+    grid.innerHTML += `<div class="cal-cell out"><div class="cal-date">${d}</div></div>`;
+  }
+
+  document.getElementById('todayList').innerHTML = `
+    <div style="padding:8px 0;border-bottom:1px solid var(--border);"><strong style="font-weight:500;">10:00</strong> — Pipeline review with Diego</div>
+    <div style="padding:8px 0;"><strong style="font-weight:500;">14:30</strong> — RAE: scan contracts expiring in 90 days</div>
+  `;
+  document.getElementById('raeList').innerHTML = `
+    <div style="padding:8px 0;border-bottom:1px solid var(--border);" class="muted">Mon — Compile weekly executive brief</div>
+    <div style="padding:8px 0;border-bottom:1px solid var(--border);" class="muted">Wed — Flag invoices overdue &gt; 30 days</div>
+    <div style="padding:8px 0;" class="muted">Fri — Draft renewal outreach for Halstead Group</div>
+  `;
+</script>
+</body>
+</html>
