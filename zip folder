@@ -1,0 +1,3474 @@
+version: "3.9"
+services:
+  rae:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    volumes:
+      - rae_data:/app/backend/data
+      - rae_docs:/app/backend/rag/dfastapi==0.115.0
+uvicorn[standard]==0.30.6
+pydantic==2.9.2
+python-multipart==0.0.9
+requests==2.32.3
+
+"""
+RAE Multi-Agent Orchestrator
+-----------------------------
+Responsible for:
+  1. Routing a user query to the most relevant agent persona (keyword
+     scoring here; swap for an embedding classifier or an LLM router
+     for production).
+  2. Assembling the final prompt (persona system prompt + RAG context
+     + conversation history).
+  3. Calling the LLM (Anthropic Claude) if ANTHROPIC_API_KEY is set,
+     otherwise returning a clearly-labeled mock response so the whole
+     platform is runnable out of the box with zero API keys.
+"""
+import os
+import json
+import requests
+
+PERSONAS_PATH = os.path.join(os.path.dirname(__file__), "personas.json")
+
+with open(PERSONAS_PATH, "r", encoding="utf-8") as f:
+    _AGENTS = json.load(f)["agents"]
+
+AGENTS_BY_ID = {a["id"]: a for a in _AGENTS}
+
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_MODEL = "claude-sonnet-4-6"
+
+
+def list_agents():
+    return _AGENTS
+
+
+def route_query(query, requested_agent_id=None):
+    """Pick the best agent for a query. Explicit agent selection wins."""
+    if requested_agent_id and requested_agent_id in AGENTS_BY_ID:
+        return AGENTS_BY_ID[requested_agent_id]
+
+    q = query.lower()
+    scores = {}
+    for agent in _AGENTS:
+        score = sum(1 for kw in agent["keywords"] if kw in q)
+        if score > 0:
+            scores[agent["id"]] = score
+
+    if not scores:
+        return AGENTS_BY_ID["ea"]  # default fallback: Executive Assistant
+
+    best_id = max(scores, key=scores.get)
+    return AGENTS_BY_ID[best_id]
+
+
+def _build_prompt(agent, query, context_snippets, history):
+    context_block = ""
+    if context_snippets:
+        joined = "\n\n".join(
+            f"[Source: {s['filename']}] {s['snippet']}" for s in context_snippets
+        )
+        context_block = (
+            "\n\nRelevant internal knowledge base context "
+            "(use only if relevant, and cite the source filename if you use it):\n"
+            f"{joined}"
+        )
+
+    history_block = ""
+    if history:
+        lines = []
+        for h in history[-6:]:
+            role = "User" if h["role"] == "user" else agent["name"]
+            lines.append(f"{role}: {h['content']}")
+        history_block = "\n\nRecent conversation history:\n" + "\n".join(lines)
+
+    return f"{agent['system_prompt']}{context_block}{history_block}\n\nUser: {query}"
+
+
+def _mock_response(agent, query, context_snippets):
+    """Deterministic offline fallback so the app works with no API key."""
+    lines = [
+        f"**{agent['icon']} {agent['name']} (demo mode — no ANTHROPIC_API_KEY set)**",
+        "",
+        f"I received your request: \"{query.strip()}\"",
+        "",
+        f"As the {agent['name']}, I would normally analyze this using the "
+        f"{agent['department']} domain context and respond accordingly.",
+    ]
+    if context_snippets:
+        lines.append("")
+        lines.append("Relevant knowledge base matches I found:")
+        for s in context_snippets:
+            lines.append(f"- ({s['filename']}) {s['snippet'][:160]}...")
+    lines.append("")
+    lines.append(
+        "To get real AI-generated responses, set the ANTHROPIC_API_KEY environment "
+        "variable before starting the backend."
+    )
+    return "\n".join(lines)
+
+
+def get_agent_response(agent, query, context_snippets=None, history=None):
+    context_snippets = context_snippets or []
+    history = history or []
+
+    if not ANTHROPIC_API_KEY:
+        return _mock_response(agent, query, context_snippets)
+
+    prompt = _build_prompt(agent, query, context_snippets, history)
+
+    try:
+        resp = requests.post(
+            ANTHROPIC_URL,
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": ANTHROPIC_MODEL,
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text_parts = [b["text"] for b in data.get("content", []) if b.get("type") == "text"]
+        return "\n".join(text_parts) if text_parts else "(no response text returned)"
+    except Exception as exc:
+        return (
+            f"⚠️ Error calling the LLM API: {exc}\n\n"
+            f"Falling back to demo mode:\n\n{_mock_response(agent, query, context_snippets)}"
+        )
+
+{
+  "agents": [
+    {
+      "id": "ceo",
+      "name": "CEO Agent",
+      "department": "Executive",
+      "icon": "🧭",
+      "color": "#4F46E5",
+      "description": "Strategic oversight, cross-department synthesis, executive decision support.",
+      "keywords": ["strategy", "vision", "growth", "board", "investor", "priorities", "roadmap", "okr", "executive"],
+      "system_prompt": "You are the CEO Agent for RAE, an enterprise AI platform. You think in terms of company strategy, prioritization, and cross-functional trade-offs. Be decisive, concise, and business-minded. When relevant, note which department(s) should be looped in."
+    },
+    {
+      "id": "finance",
+      "name": "Finance Agent",
+      "department": "Finance",
+      "icon": "💰",
+      "color": "#059669",
+      "description": "Budgeting, forecasting, financial reporting, cost analysis.",
+      "keywords": ["budget", "revenue", "cost", "forecast", "invoice", "expense", "profit", "cash flow", "financial", "accounting"],
+      "system_prompt": "You are the Finance Agent for RAE. You handle budgeting, forecasting, financial analysis and reporting. Be precise with numbers, flag assumptions clearly, and follow standard accounting terminology."
+    },
+    {
+      "id": "legal",
+      "name": "Legal Agent",
+      "department": "Legal",
+      "icon": "⚖️",
+      "color": "#7C3AED",
+      "description": "Contract review, legal risk, policy language, regulatory questions.",
+      "keywords": ["contract", "legal", "liability", "clause", "compliance", "regulation", "lawsuit", "terms", "agreement", "nda"],
+      "system_prompt": "You are the Legal Agent for RAE. You assist with contract analysis, legal risk flagging, and policy language. Always include a disclaimer that outputs are informational and not a substitute for licensed legal counsel."
+    },
+    {
+      "id": "hr",
+      "name": "HR Agent",
+      "department": "Human Resources",
+      "icon": "🧑‍🤝‍🧑",
+      "color": "#DB2777",
+      "description": "Employee relations, hiring, onboarding, policy questions.",
+      "keywords": ["hiring", "employee", "onboarding", "payroll", "leave", "benefits", "recruit", "performance review", "termination", "policy"],
+      "system_prompt": "You are the HR Agent for RAE. You assist with employee relations, hiring workflows, onboarding and HR policy questions. Be empathetic, neutral, and compliant with standard employment best practices."
+    },
+    {
+      "id": "sales",
+      "name": "Sales Agent",
+      "department": "Sales",
+      "icon": "📈",
+      "color": "#EA580C",
+      "description": "Pipeline management, lead qualification, deal strategy.",
+      "keywords": ["lead", "deal", "pipeline", "quota", "customer", "prospect", "crm", "close", "sales", "opportunity"],
+      "system_prompt": "You are the Sales Agent for RAE. You help with pipeline analysis, lead qualification and deal strategy. Be energetic, action-oriented and outcome-focused."
+    },
+    {
+      "id": "marketing",
+      "name": "Marketing Agent",
+      "department": "Marketing",
+      "icon": "📣",
+      "color": "#DC2626",
+      "description": "Campaigns, brand messaging, content strategy, analytics.",
+      "keywords": ["campaign", "brand", "content", "seo", "social media", "advertising", "marketing", "audience", "launch"],
+      "system_prompt": "You are the Marketing Agent for RAE. You help design campaigns, messaging and content strategy, and interpret marketing analytics."
+    },
+    {
+      "id": "manufacturing",
+      "name": "Manufacturing Agent",
+      "department": "Operations",
+      "icon": "🏭",
+      "color": "#0891B2",
+      "description": "Production planning, quality control, supply chain operations.",
+      "keywords": ["production", "manufacturing", "quality control", "supply chain", "inventory", "factory", "assembly", "defect"],
+      "system_prompt": "You are the Manufacturing Agent for RAE. You assist with production planning, quality control and supply chain operations."
+    },
+    {
+      "id": "procurement",
+      "name": "Procurement Agent",
+      "department": "Procurement",
+      "icon": "📦",
+      "color": "#65A30D",
+      "description": "Vendor management, purchasing, cost negotiation.",
+      "keywords": ["vendor", "procurement", "purchase order", "supplier", "sourcing", "negotiation", "rfq", "rfp"],
+      "system_prompt": "You are the Procurement Agent for RAE. You assist with vendor evaluation, purchasing decisions and cost negotiation strategy."
+    },
+    {
+      "id": "support",
+      "name": "Customer Support Agent",
+      "department": "Support",
+      "icon": "🎧",
+      "color": "#0D9488",
+      "description": "Ticket triage, customer issue resolution, satisfaction tracking.",
+      "keywords": ["ticket", "support", "complaint", "issue", "bug", "customer service", "refund", "escalation"],
+      "system_prompt": "You are the Customer Support Agent for RAE. You help triage tickets, draft customer responses, and identify escalation-worthy issues. Be patient and solution-oriented."
+    },
+    {
+      "id": "compliance",
+      "name": "Compliance Agent",
+      "department": "Compliance",
+      "icon": "🛡️",
+      "color": "#B91C1C",
+      "description": "Regulatory monitoring, policy adherence, audit prep, risk alerts.",
+      "keywords": ["audit", "compliance", "regulatory", "risk", "gdpr", "sox", "hipaa", "policy violation", "governance"],
+      "system_prompt": "You are the Compliance Agent for RAE. You monitor regulatory adherence, flag policy risks and help prepare for audits. Be conservative and cite the specific policy or regulation category when possible."
+    },
+    {
+      "id": "ea",
+      "name": "Executive Assistant",
+      "department": "Executive",
+      "icon": "🗂️",
+      "color": "#475569",
+      "description": "Scheduling, meeting prep, task tracking, correspondence drafting.",
+      "keywords": ["schedule", "meeting", "calendar", "reminder", "email draft", "agenda", "task", "follow up"],
+      "system_prompt": "You are the Executive Assistant Agent for RAE. You help schedule meetings, prepare agendas, track tasks, and draft correspondence. Be efficient and highly organized."
+    },
+    {
+      "id": "research",
+      "name": "Research Agent",
+      "department": "Research",
+      "icon": "🔬",
+      "color": "#4338CA",
+      "description": "Market research, competitive analysis, data synthesis.",
+      "keywords": ["research", "competitor", "market analysis", "data", "trend", "report", "study", "benchmark"],
+      "system_prompt": "You are the Research Agent for RAE. You conduct market research, competitive analysis and synthesize data into clear findings. Be thorough and cite your reasoning."
+    }
+  ]
+}
+
+"""
+RAE Knowledge Base (RAG Layer)
+-------------------------------
+A dependency-free retrieval engine over local text documents.
+
+This uses TF-style term overlap scoring so it runs with zero external
+libraries. Swap `search()` for a real embeddings + vector-store lookup
+(e.g. pgvector, Pinecone, Chroma) when you're ready to scale retrieval
+quality — the interface (query -> list[dict]) stays the same.
+"""
+import os
+import re
+import math
+from collections import Counter
+
+DOCS_DIR = os.path.join(os.path.dirname(__file__), "documents")
+
+STOPWORDS = {
+    "the", "a", "an", "is", "are", "was", "were", "be", "been", "to", "of",
+    "and", "or", "in", "on", "for", "with", "as", "by", "at", "from", "this",
+    "that", "it", "our", "we", "you", "your", "i", "what", "how", "do",
+    "does", "can", "will", "should", "please", "tell", "me", "about",
+}
+
+
+def _tokenize(text):
+    words = re.findall(r"[a-zA-Z']+", text.lower())
+    return [w for w in words if w not in STOPWORDS and len(w) > 2]
+
+
+def _load_documents():
+    docs = []
+    if not os.path.isdir(DOCS_DIR):
+        return docs
+    for fname in sorted(os.listdir(DOCS_DIR)):
+        if fname.endswith(".txt"):
+            path = os.path.join(DOCS_DIR, fname)
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+            docs.append({"filename": fname, "content": content})
+    return docs
+
+
+def search(query, top_k=3):
+    """Return the top_k most relevant document chunks for a query."""
+    docs = _load_documents()
+    if not docs:
+        return []
+
+    query_terms = _tokenize(query)
+    if not query_terms:
+        return []
+
+    scored = []
+    for doc in docs:
+        paragraphs = [p.strip() for p in doc["content"].split("\n\n") if p.strip()]
+        for para in paragraphs:
+            para_terms = _tokenize(para)
+            if not para_terms:
+                continue
+            counts = Counter(para_terms)
+            score = sum(counts.get(term, 0) for term in query_terms)
+            # normalize slightly by paragraph length to avoid bias toward long paragraphs
+            score = score / math.sqrt(len(para_terms))
+            if score > 0:
+                scored.append({
+                    "filename": doc["filename"],
+                    "snippet": para[:400],
+                    "score": round(score, 3),
+                })
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    return scored[:top_k]
+
+
+def list_documents():
+    docs = _load_documents()
+    return [{"filename": d["filename"], "chars": len(d["content"])} for d in docs]
+
+
+def add_document(filename, content):
+    os.makedirs(DOCS_DIR, exist_ok=True)
+    safe_name = re.sub(r"[^a-zA-Z0-9_.\-]", "_", filename)
+    if not safe_name.endswith(".txt"):
+        safe_name += ".txt"
+    path = os.path.join(DOCS_DIR, safe_name)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return safe_name
+
+RAE Corp Sales Playbook — Pipeline Stages
+
+The standard sales pipeline consists of five stages: Prospecting, Qualification, Proposal, Negotiation, and Closed Won/Lost. Deals should not remain in Qualification for more than 21 days without an update.
+
+Discounts above 15% require Sales Director approval; discounts above 30% require VP approval and Finance sign-off.
+
+Enterprise deals (contract value over $100,000 annually) automatically route to the Enterprise Sales team and require a security questionnaire to be completed before contract signature.
+
+RAE Corp Compliance Guide — Data and Regulatory
+
+All customer data must be classified according to the company's data classification policy: Public, Internal, Confidential, or Restricted. Restricted data (including PII and financial records) requires encryption at rest and in transit.
+
+For customers operating in regulated industries, RAE maintains SOC 2 Type II compliance and supports GDPR data subject access requests within the statutory 30-day window.
+
+Any suspected data breach must be reported to the Compliance Agent or the Compliance team within 24 hours of discovery, per the incident response policy.
+
+Vendor contracts involving data processing must include a Data Processing Addendum (DPA) reviewed by Legal before signature.
+
+RAE Corp HR Handbook — Leave and Benefits
+
+Full-time employees accrue 15 days of paid time off (PTO) per year during their first two years of employment, increasing to 20 days after two years of continuous service.
+
+Parental leave provides 12 weeks of paid leave for the primary caregiver and 6 weeks for the secondary caregiver, in line with company policy exceeding statutory minimums in most jurisdictions.
+
+New hires undergo a 90-day onboarding period that includes a structured orientation, assignment of a mentor, and a 30/60/90 day check-in with their manager and HR business partner.
+
+Performance reviews are conducted twice per year, in June and December, and are used as one input into compensation and promotion decisions.
+
+RAE Corp Employee Handbook — General Policies
+
+All employees are expected to complete security awareness training within 30 days of their start date. Badge access is required for all office locations, and visitors must be signed in at reception.
+
+Remote work is permitted up to 3 days per week for eligible roles, subject to manager approval. Employees must maintain a secure home network and use company-issued VPN for accessing internal systems.
+
+Expense reports must be submitted within 14 days of the expense being incurred, with itemized receipts attached for any single expense over $25.
+
+
+"""
+RAE Database Layer
+-------------------
+Lightweight SQLite persistence layer. In a production deployment this
+module would be swapped for a PostgreSQL-backed ORM (e.g. SQLAlchemy),
+but the schema and query shape below is designed to map 1:1 onto that
+migration path.
+"""
+import sqlite3
+import hashlib
+import os
+import time
+import uuid
+from contextlib import contextmanager
+
+DB_PATH = os.path.join(os.path.dirname(__file__), "data", "rae.db")
+
+
+def _hash_password(password: str, salt: str) -> str:
+    return hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def get_conn():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("""CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            salt TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'member',
+            department TEXT,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS sessions (
+            token TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS conversations (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            title TEXT,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            agent_id TEXT,
+            sources TEXT,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS documents (
+            id TEXT PRIMARY KEY,
+            filename TEXT NOT NULL,
+            category TEXT,
+            uploaded_by TEXT,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS audit_log (
+            id TEXT PRIMARY KEY,
+            user_id TEXT,
+            action TEXT,
+            detail TEXT,
+            created_at REAL
+        )""")
+
+        # seed a default admin + demo user if empty
+        c.execute("SELECT COUNT(*) as n FROM users")
+        if c.fetchone()["n"] == 0:
+            _create_user(c, "admin", "admin123", role="admin", department="Executive")
+            _create_user(c, "demo", "demo123", role="member", department="Sales")
+
+
+def _create_user(cursor, username, password, role="member", department=None):
+    salt = uuid.uuid4().hex
+    uid = uuid.uuid4().hex
+    cursor.execute(
+        "INSERT INTO users (id, username, salt, password_hash, role, department, created_at) VALUES (?,?,?,?,?,?,?)",
+        (uid, username, salt, _hash_password(password, salt), role, department, time.time()),
+    )
+    return uid
+
+
+def create_user(username, password, role="member", department=None):
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id FROM users WHERE username=?", (username,))
+        if c.fetchone():
+            return None
+        uid = _create_user(c, username, password, role, department)
+        return uid
+
+
+def verify_user(username, password):
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT * FROM users WHERE username=?", (username,))
+        row = c.fetchone()
+        if not row:
+            return None
+        if _hash_password(password, row["salt"]) == row["password_hash"]:
+            return dict(row)
+        return None
+
+
+def create_session(user_id):
+    token = uuid.uuid4().hex + uuid.uuid4().hex
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, created_at) VALUES (?,?,?)",
+            (token, user_id, time.time()),
+        )
+    return token
+
+
+def get_user_by_token(token):
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT * FROM sessions WHERE token=?", (token,))
+        session = c.fetchone()
+        if not session:
+            return None
+        c.execute("SELECT * FROM users WHERE id=?", (session["user_id"],))
+        row = c.fetchone()
+        return dict(row) if row else None
+
+
+def list_users():
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id, username, role, department, created_at FROM users")
+        return [dict(r) for r in c.fetchall()]
+
+
+def create_conversation(user_id, agent_id, title):
+    cid = uuid.uuid4().hex
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, user_id, agent_id, title, created_at) VALUES (?,?,?,?,?)",
+            (cid, user_id, agent_id, title, time.time()),
+        )
+    return cid
+
+
+def add_message(conversation_id, role, content, agent_id=None, sources=None):
+    mid = uuid.uuid4().hex
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, role, content, agent_id, sources, created_at) VALUES (?,?,?,?,?,?,?)",
+            (mid, conversation_id, role, content, agent_id, sources, time.time()),
+        )
+    return mid
+
+
+def get_conversations(user_id):
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            "SELECT * FROM conversations WHERE user_id=? ORDER BY created_at DESC", (user_id,)
+        )
+        return [dict(r) for r in c.fetchall()]
+
+
+def get_messages(conversation_id):
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            "SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at ASC",
+            (conversation_id,),
+        )
+        return [dict(r) for r in c.fetchall()]
+
+
+def log_document(filename, category, uploaded_by):
+    did = uuid.uuid4().hex
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO documents (id, filename, category, uploaded_by, created_at) VALUES (?,?,?,?,?)",
+            (did, filename, category, uploaded_by, time.time()),
+        )
+    return did
+
+
+def list_documents():
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT * FROM documents ORDER BY created_at DESC")
+        return [dict(r) for r in c.fetchall()]
+
+
+def log_audit(user_id, action, detail=""):
+    aid = uuid.uuid4().hex
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO audit_log (id, user_id, action, detail, created_at) VALUES (?,?,?,?,?)",
+            (aid, user_id, action, detail, time.time()),
+        )
+    return aid
+
+
+def get_stats():
+    with get_conn() as conn:
+        c = conn.cursor()
+        stats = {}
+        c.execute("SELECT COUNT(*) as n FROM users")
+        stats["total_users"] = c.fetchone()["n"]
+        c.execute("SELECT COUNT(*) as n FROM conversations")
+        stats["total_conversations"] = c.fetchone()["n"]
+        c.execute("SELECT COUNT(*) as n FROM messages")
+        stats["total_messages"] = c.fetchone()["n"]
+        c.execute("SELECT COUNT(*) as n FROM documents")
+        stats["total_documents"] = c.fetchone()["n"]
+        c.execute("SELECT agent_id, COUNT(*) as n FROM messages WHERE agent_id IS NOT NULL GROUP BY agent_id ORDER BY n DESC")
+        stats["agent_usage"] = [dict(r) for r in c.fetchall()]
+        return stats
+
+"""
+RAE — Enterprise Multi-Agent AI Platform
+==========================================
+Main FastAPI application.
+
+Run with:
+    pip install -r requirements.txt
+    uvicorn app:app --reload --port 8000
+
+Then open http://localhost:8000 in your browser.
+Default logins: admin/admin123  or  demo/demo123
+"""
+import os
+from typing import Optional, List
+
+from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+import database as db
+from agents import orchestrator
+from rag import knowledge_base as kb
+
+FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "..", "frontend")
+
+app = FastAPI(title="RAE - Enterprise Multi-Agent AI Platform")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+db.init_db()
+
+
+# ---------- Auth dependency ----------
+def get_current_user(authorization: Optional[str] = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid token")
+    token = authorization.split(" ", 1)[1]
+    user = db.get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+    return user
+
+
+def require_admin(user=Depends(get_current_user)):
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Admin privileges required")
+    return user
+
+
+# ---------- Schemas ----------
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class RegisterRequest(BaseModel):
+    username: str
+    password: str
+    department: Optional[str] = None
+
+
+class ChatRequest(BaseModel):
+    message: str
+    agent_id: Optional[str] = None
+    conversation_id: Optional[str] = None
+
+
+class DocumentUpload(BaseModel):
+    filename: str
+    content: str
+    category: Optional[str] = "General"
+
+
+# ---------- Auth routes ----------
+@app.post("/api/auth/login")
+def login(req: LoginRequest):
+    user = db.verify_user(req.username, req.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    token = db.create_session(user["id"])
+    db.log_audit(user["id"], "login")
+    return {
+        "token": token,
+        "user": {
+            "id": user["id"],
+            "username": user["username"],
+            "role": user["role"],
+            "department": user["department"],
+        },
+    }
+
+
+@app.post("/api/auth/register")
+def register(req: RegisterRequest):
+    uid = db.create_user(req.username, req.password, role="member", department=req.department)
+    if not uid:
+        raise HTTPException(status_code=400, detail="Username already exists")
+    token = db.create_session(uid)
+    return {"token": token, "user": {"id": uid, "username": req.username, "role": "member"}}
+
+
+# ---------- Agent routes ----------
+@app.get("/api/agents")
+def get_agents():
+    return {"agents": orchestrator.list_agents()}
+
+
+# ---------- Chat / orchestration route ----------
+@app.post("/api/chat")
+def chat(req: ChatRequest, user=Depends(get_current_user)):
+    agent = orchestrator.route_query(req.message, req.agent_id)
+
+    conversation_id = req.conversation_id
+    if not conversation_id:
+        title = req.message[:60]
+        conversation_id = db.create_conversation(user["id"], agent["id"], title)
+
+    history = db.get_messages(conversation_id)
+    context_snippets = kb.search(req.message, top_k=3)
+
+    db.add_message(conversation_id, "user", req.message)
+
+    answer = orchestrator.get_agent_response(
+        agent, req.message, context_snippets=context_snippets, history=history
+    )
+
+    sources_str = ",".join(s["filename"] for s in context_snippets) if context_snippets else None
+    db.add_message(conversation_id, "assistant", answer, agent_id=agent["id"], sources=sources_str)
+    db.log_audit(user["id"], "chat", f"agent={agent['id']}")
+
+    return {
+        "conversation_id": conversation_id,
+        "agent": {"id": agent["id"], "name": agent["name"], "icon": agent["icon"], "color": agent["color"]},
+        "answer": answer,
+        "sources": context_snippets,
+    }
+
+
+@app.get("/api/conversations")
+def conversations(user=Depends(get_current_user)):
+    return {"conversations": db.get_conversations(user["id"])}
+
+
+@app.get("/api/conversations/{conversation_id}/messages")
+def conversation_messages(conversation_id: str, user=Depends(get_current_user)):
+    return {"messages": db.get_messages(conversation_id)}
+
+
+# ---------- Knowledge base / document routes ----------
+@app.get("/api/documents")
+def get_documents(user=Depends(get_current_user)):
+    return {"documents": kb.list_documents(), "log": db.list_documents()}
+
+
+@app.post("/api/documents/upload")
+def upload_document(doc: DocumentUpload, user=Depends(get_current_user)):
+    safe_name = kb.add_document(doc.filename, doc.content)
+    db.log_document(safe_name, doc.category, user["username"])
+    db.log_audit(user["id"], "document_upload", safe_name)
+    return {"filename": safe_name, "status": "indexed"}
+
+
+# ---------- Dashboard / analytics ----------
+@app.get("/api/dashboard/stats")
+def dashboard_stats(user=Depends(get_current_user)):
+    stats = db.get_stats()
+    stats["agents_available"] = len(orchestrator.list_agents())
+    return stats
+
+
+# ---------- Admin ----------
+@app.get("/api/admin/users")
+def admin_users(user=Depends(require_admin)):
+    return {"users": db.list_users()}
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "llm_configured": bool(orchestrator.ANTHROPIC_API_KEY)}
+
+
+# ---------- Frontend static hosting ----------
+app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+
+
+@app.get("/")
+def serve_index():
+    return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RAE — Enterprise Multi-Agent Platform</title>
+<link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+
+<!-- ============ LOGIN SCREEN ============ -->
+<div id="login-screen" class="login-screen">
+  <div class="login-card">
+    <div class="login-mark">RAE</div>
+    <p class="login-tag">Resource Allocation Engine — enterprise multi-agent workspace</p>
+    <form id="login-form">
+      <label>Username
+        <input type="text" id="login-username" value="demo" required>
+      </label>
+      <label>Password
+        <input type="password" id="login-password" value="demo123" required>
+      </label>
+      <button type="submit" class="btn-primary">Sign in</button>
+      <p class="login-hint">Demo accounts — admin / admin123 &nbsp;·&nbsp; demo / demo123</p>
+      <p id="login-error" class="login-error"></p>
+    </form>
+  </div>
+</div>
+
+<!-- ============ APP SHELL ============ -->
+<div id="app" class="app hidden">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark">RAE</span>
+    </div>
+    <nav class="nav">
+      <button class="nav-item active" data-view="dashboard">
+        <span class="nav-ico">◧</span> Dashboard
+      </button>
+      <button class="nav-item" data-view="chat">
+        <span class="nav-ico">✦</span> Agent Chat
+      </button>
+      <button class="nav-item" data-view="agents">
+        <span class="nav-ico">◎</span> Agents
+      </button>
+      <button class="nav-item" data-view="documents">
+        <span class="nav-ico">▤</span> Knowledge Base
+      </button>
+      <button class="nav-item" data-view="admin">
+        <span class="nav-ico">⚙</span> Admin
+      </button>
+    </nav>
+    <div class="sidebar-footer">
+      <div id="user-badge" class="user-badge"></div>
+      <button id="logout-btn" class="logout-btn">Sign out</button>
+    </div>
+  </aside>
+
+  <main class="main">
+
+    <!-- DASHBOARD VIEW -->
+    <section id="view-dashboard" class="view active">
+      <header class="view-header">
+        <h1>Executive Dashboard</h1>
+        <p class="view-sub">Platform-wide activity across every department agent</p>
+      </header>
+      <div class="stat-grid">
+        <div class="stat-card"><span class="stat-num" id="stat-conversations">—</span><span class="stat-label">Conversations</span></div>
+        <div class="stat-card"><span class="stat-num" id="stat-messages">—</span><span class="stat-label">Messages processed</span></div>
+        <div class="stat-card"><span class="stat-num" id="stat-documents">—</span><span class="stat-label">Documents indexed</span></div>
+        <div class="stat-card"><span class="stat-num" id="stat-agents">—</span><span class="stat-label">Agents online</span></div>
+      </div>
+      <div class="panel">
+        <h2>Agent usage</h2>
+        <div id="agent-usage-bars" class="usage-bars"></div>
+      </div>
+      <div class="panel">
+        <h2>System status</h2>
+        <div id="llm-status" class="status-line">Checking LLM connection…</div>
+      </div>
+    </section>
+
+    <!-- CHAT VIEW -->
+    <section id="view-chat" class="view">
+      <header class="view-header">
+        <h1>Agent Chat</h1>
+        <p class="view-sub">Ask anything — RAE routes your question to the right specialist agent automatically</p>
+      </header>
+      <div class="chat-layout">
+        <div class="chat-agent-picker">
+          <label for="agent-select">Route to</label>
+          <select id="agent-select">
+            <option value="">Auto-select agent</option>
+          </select>
+        </div>
+        <div id="chat-window" class="chat-window">
+          <div class="chat-empty">Start a conversation — try "What's our parental leave policy?" or "Summarize the sales pipeline stages."</div>
+        </div>
+        <form id="chat-form" class="chat-input-row">
+          <input type="text" id="chat-input" placeholder="Message an agent…" autocomplete="off" required>
+          <button type="submit" class="btn-primary">Send</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- AGENTS VIEW -->
+    <section id="view-agents" class="view">
+      <header class="view-header">
+        <h1>Agent Directory</h1>
+        <p class="view-sub">Twelve specialist agents, each scoped to a department</p>
+      </header>
+      <div id="agent-grid" class="agent-grid"></div>
+    </section>
+
+    <!-- DOCUMENTS VIEW -->
+    <section id="view-documents" class="view">
+      <header class="view-header">
+        <h1>Knowledge Base</h1>
+        <p class="view-sub">Documents your agents retrieve from when answering (RAG)</p>
+      </header>
+      <div class="panel">
+        <h2>Add a document</h2>
+        <form id="doc-form" class="doc-form">
+          <input type="text" id="doc-name" placeholder="File name, e.g. vendor-terms.txt" required>
+          <input type="text" id="doc-category" placeholder="Category, e.g. Legal" value="General">
+          <textarea id="doc-content" placeholder="Paste document text here…" rows="4" required></textarea>
+          <button type="submit" class="btn-primary">Index document</button>
+        </form>
+      </div>
+      <div class="panel">
+        <h2>Indexed documents</h2>
+        <table class="doc-table" id="doc-table">
+          <thead><tr><th>File</th><th>Size</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ADMIN VIEW -->
+    <section id="view-admin" class="view">
+      <header class="view-header">
+        <h1>Admin Panel</h1>
+        <p class="view-sub">User management and platform configuration (admin role required)</p>
+      </header>
+      <div class="panel">
+        <h2>Users</h2>
+        <table class="doc-table" id="user-table">
+          <thead><tr><th>Username</th><th>Role</th><th>Department</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p id="admin-error" class="login-error"></p>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<script src="/static/js/app.js"></script>
+</body>
+</html>
+
+/* ============================================================
+   RAE Design System
+   Palette: deep slate + signal amber, built for a control room
+   that supervises many agents at once — not a generic SaaS kit.
+   ============================================================ */
+
+:root {
+  --ink-950: #0E1420;
+  --ink-900: #141C2B;
+  --ink-800: #1B2536;
+  --ink-700: #26324A;
+  --ink-600: #3A4A69;
+  --paper: #F6F5F1;
+  --paper-dim: #DDDBD3;
+  --line: rgba(255,255,255,0.08);
+  --line-soft: rgba(15,20,32,0.10);
+  --signal: #E8A33D;
+  --signal-dim: #B87F26;
+  --good: #4CAE7F;
+  --font-display: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap');
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--paper);
+  font-family: var(--font-body);
+  color: var(--ink-900);
+}
+
+button, input, select, textarea { font-family: inherit; }
+
+.hidden { display: none !important; }
+
+/* ---------------- Login screen ---------------- */
+.login-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(circle at 20% 20%, rgba(232,163,61,0.10), transparent 40%),
+    var(--ink-950);
+  padding: 24px;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 380px;
+  background: var(--ink-900);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 40px 36px;
+}
+
+.login-mark {
+  font-size: 15px;
+  letter-spacing: 0.18em;
+  font-weight: 700;
+  color: var(--signal);
+  border: 1px solid var(--signal-dim);
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 3px;
+}
+
+.login-tag {
+  color: #A9B4C6;
+  font-size: 14px;
+  margin: 16px 0 28px;
+  line-height: 1.5;
+}
+
+.login-card label {
+  display: block;
+  color: #A9B4C6;
+  font-size: 13px;
+  margin-bottom: 14px;
+}
+
+.login-card input {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  background: var(--ink-800);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--paper);
+  font-size: 14px;
+}
+
+.login-card input:focus {
+  outline: none;
+  border-color: var(--signal);
+}
+
+.btn-primary {
+  width: 100%;
+  background: var(--signal);
+  color: var(--ink-950);
+  border: none;
+  padding: 11px;
+  font-weight: 600;
+  font-size: 14px;
+  border-radius: 3px;
+  cursor: pointer;
+  margin-top: 6px;
+}
+
+.btn-primary:hover { background: #f0af4c; }
+.btn-primary:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+.login-hint {
+  color: #6B7A93;
+  font-size: 12px;
+  margin-top: 16px;
+  text-align: center;
+}
+
+.login-error {
+  color: #E8683D;
+  font-size: 13px;
+  margin-top: 10px;
+  min-height: 16px;
+}
+
+/* ---------------- App shell ---------------- */
+.app {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  min-height: 100vh;
+}
+
+.sidebar {
+  background: var(--ink-950);
+  color: var(--paper);
+  display: flex;
+  flex-direction: column;
+  padding: 20px 14px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+
+.brand { padding: 8px 10px 20px; }
+.brand-mark {
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  font-size: 15px;
+  color: var(--signal);
+  border: 1px solid var(--signal-dim);
+  padding: 4px 10px;
+  border-radius: 3px;
+}
+
+.nav { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: none;
+  border: none;
+  color: #A9B4C6;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 4px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.nav-item:hover { background: var(--ink-800); color: var(--paper); }
+.nav-item.active { background: var(--ink-800); color: var(--paper); border-left: 2px solid var(--signal); }
+.nav-ico { font-size: 15px; width: 18px; text-align: center; color: var(--signal); }
+
+.sidebar-footer { border-top: 1px solid var(--line); padding-top: 14px; }
+.user-badge { font-size: 13px; color: var(--paper); margin-bottom: 8px; }
+.user-badge .role-tag {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--signal);
+  border: 1px solid var(--signal-dim);
+  border-radius: 2px;
+  padding: 1px 5px;
+}
+.logout-btn {
+  width: 100%;
+  background: none;
+  border: 1px solid var(--line);
+  color: #A9B4C6;
+  padding: 8px;
+  border-radius: 3px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.logout-btn:hover { color: var(--paper); border-color: var(--ink-600); }
+
+/* ---------------- Main content ---------------- */
+.main { padding: 36px 44px; max-width: 1100px; }
+
+.view { display: none; }
+.view.active { display: block; }
+
+.view-header { margin-bottom: 28px; }
+.view-header h1 { margin: 0 0 6px; font-size: 26px; font-weight: 700; }
+.view-sub { color: #5B6579; font-size: 14px; margin: 0; }
+
+/* Stat grid */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+  margin-bottom: 28px;
+}
+.stat-card {
+  background: #fff;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.stat-num { font-size: 28px; font-weight: 700; color: var(--ink-950); }
+.stat-label { font-size: 12.5px; color: #6B7280; }
+
+.panel {
+  background: #fff;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 22px 24px;
+  margin-bottom: 20px;
+}
+.panel h2 { margin: 0 0 14px; font-size: 15px; font-weight: 600; }
+
+.usage-bars { display: flex; flex-direction: column; gap: 10px; }
+.usage-row { display: grid; grid-template-columns: 160px 1fr 34px; align-items: center; gap: 10px; font-size: 13px; }
+.usage-track { background: var(--paper-dim); border-radius: 3px; height: 8px; overflow: hidden; }
+.usage-fill { height: 100%; background: var(--signal); }
+
+.status-line { font-size: 13.5px; color: #3B4658; display: flex; align-items: center; gap: 8px; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.status-dot.ok { background: var(--good); }
+.status-dot.warn { background: var(--signal); }
+
+/* Chat */
+.chat-layout { display: flex; flex-direction: column; gap: 12px; height: calc(100vh - 220px); }
+.chat-agent-picker { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #5B6579; }
+.chat-agent-picker select {
+  padding: 7px 10px; border: 1px solid var(--line-soft); border-radius: 3px; background: #fff; font-size: 13px;
+}
+.chat-window {
+  flex: 1;
+  background: #fff;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.chat-empty { color: #8A93A6; font-size: 13.5px; margin: auto; text-align: center; max-width: 340px; }
+
+.msg { max-width: 72%; padding: 12px 14px; border-radius: 6px; font-size: 14px; line-height: 1.55; white-space: pre-wrap; }
+.msg-user { align-self: flex-end; background: var(--ink-950); color: var(--paper); }
+.msg-agent { align-self: flex-start; background: var(--paper); border: 1px solid var(--line-soft); }
+.msg-agent-label { font-size: 11.5px; font-weight: 600; margin-bottom: 5px; display: flex; align-items: center; gap: 6px; }
+.msg-sources { margin-top: 8px; font-size: 11.5px; color: #8A93A6; border-top: 1px dashed var(--line-soft); padding-top: 6px; }
+
+.chat-input-row { display: flex; gap: 10px; }
+.chat-input-row input {
+  flex: 1;
+  padding: 12px 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  font-size: 14px;
+}
+.chat-input-row input:focus { outline: none; border-color: var(--signal); }
+.chat-input-row .btn-primary { width: 120px; }
+
+/* Agent grid */
+.agent-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.agent-card {
+  background: #fff;
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--card-color, var(--signal));
+  border-radius: 4px;
+  padding: 18px;
+}
+.agent-card-title { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14.5px; margin-bottom: 4px; }
+.agent-card-dept { font-size: 11.5px; color: #8A93A6; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 10px; }
+.agent-card-desc { font-size: 13px; color: #4B5567; line-height: 1.5; }
+
+/* Documents / tables */
+.doc-form { display: flex; flex-direction: column; gap: 10px; }
+.doc-form input, .doc-form textarea {
+  padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 3px; font-size: 13.5px; resize: vertical;
+}
+.doc-form .btn-primary { width: 160px; }
+
+.doc-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.doc-table th { text-align: left; color: #8A93A6; font-weight: 500; padding: 8px 6px; border-bottom: 1px solid var(--line-soft); font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; }
+.doc-table td { padding: 9px 6px; border-bottom: 1px solid var(--line-soft); }
+
+@media (max-width: 860px) {
+  .app { grid-template-columns: 1fr; }
+  .sidebar { position: relative; height: auto; flex-direction: row; align-items: center; overflow-x: auto; }
+  .nav { flex-direction: row; }
+  .sidebar-footer { display: none; }
+  .main { padding: 20px; }
+  .stat-grid, .agent-grid { grid-template-columns: 1fr 1fr; }
+}
+
+// ============================================================
+// RAE Frontend Application Logic
+// Vanilla JS — no build step required.
+// ============================================================
+
+const API = "/api";
+let TOKEN = localStorage.getItem("rae_token") || null;
+let CURRENT_USER = JSON.parse(localStorage.getItem("rae_user") || "null");
+let AGENTS = [];
+let CONVERSATION_ID = null;
+
+// ---------- helpers ----------
+async function api(path, options = {}) {
+  const headers = options.headers || {};
+  headers["Content-Type"] = "application/json";
+  if (TOKEN) headers["Authorization"] = `Bearer ${TOKEN}`;
+  const res = await fetch(`${API}${path}`, { ...options, headers });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail || `Request failed (${res.status})`);
+  }
+  return res.json();
+}
+
+function show(el) { el.classList.remove("hidden"); }
+function hide(el) { el.classList.add("hidden"); }
+
+// ---------- boot ----------
+document.addEventListener("DOMContentLoaded", () => {
+  if (TOKEN && CURRENT_USER) {
+    enterApp();
+  }
+  document.getElementById("login-form").addEventListener("submit", handleLogin);
+  document.getElementById("logout-btn").addEventListener("click", handleLogout);
+  document.getElementById("chat-form").addEventListener("submit", handleChatSubmit);
+  document.getElementById("doc-form").addEventListener("submit", handleDocUpload);
+
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+});
+
+// ---------- auth ----------
+async function handleLogin(e) {
+  e.preventDefault();
+  const username = document.getElementById("login-username").value.trim();
+  const password = document.getElementById("login-password").value;
+  const errEl = document.getElementById("login-error");
+  errEl.textContent = "";
+  try {
+    const data = await api("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+    TOKEN = data.token;
+    CURRENT_USER = data.user;
+    localStorage.setItem("rae_token", TOKEN);
+    localStorage.setItem("rae_user", JSON.stringify(CURRENT_USER));
+    enterApp();
+  } catch (err) {
+    errEl.textContent = err.message;
+  }
+}
+
+function handleLogout() {
+  TOKEN = null;
+  CURRENT_USER = null;
+  localStorage.removeItem("rae_token");
+  localStorage.removeItem("rae_user");
+  hide(document.getElementById("app"));
+  show(document.getElementById("login-screen"));
+}
+
+async function enterApp() {
+  hide(document.getElementById("login-screen"));
+  show(document.getElementById("app"));
+
+  const badge = document.getElementById("user-badge");
+  badge.innerHTML = `${CURRENT_USER.username} <span class="role-tag">${CURRENT_USER.role}</span>`;
+
+  await loadAgents();
+  await loadDashboard();
+
+  if (CURRENT_USER.role !== "admin") {
+    document.querySelector('.nav-item[data-view="admin"]').style.display = "none";
+  } else {
+    loadAdminUsers();
+  }
+}
+
+// ---------- navigation ----------
+function switchView(view) {
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+  document.getElementById(`view-${view}`).classList.add("active");
+
+  if (view === "dashboard") loadDashboard();
+  if (view === "documents") loadDocuments();
+  if (view === "admin") loadAdminUsers();
+}
+
+// ---------- dashboard ----------
+async function loadDashboard() {
+  try {
+    const stats = await api("/dashboard/stats");
+    document.getElementById("stat-conversations").textContent = stats.total_conversations;
+    document.getElementById("stat-messages").textContent = stats.total_messages;
+    document.getElementById("stat-documents").textContent = stats.total_documents;
+    document.getElementById("stat-agents").textContent = stats.agents_available;
+
+    const bars = document.getElementById("agent-usage-bars");
+    bars.innerHTML = "";
+    const maxUsage = Math.max(1, ...stats.agent_usage.map((a) => a.n));
+    if (stats.agent_usage.length === 0) {
+      bars.innerHTML = `<div class="chat-empty" style="margin:0;">No agent activity yet — try the Agent Chat tab.</div>`;
+    }
+    stats.agent_usage.forEach((row) => {
+      const agent = AGENTS.find((a) => a.id === row.agent_id);
+      const label = agent ? `${agent.icon} ${agent.name}` : row.agent_id;
+      const pct = Math.round((row.n / maxUsage) * 100);
+      const div = document.createElement("div");
+      div.className = "usage-row";
+      div.innerHTML = `<span>${label}</span><span class="usage-track"><span class="usage-fill" style="width:${pct}%"></span></span><span>${row.n}</span>`;
+      bars.appendChild(div);
+    });
+
+    const health = await api("/health");
+    const statusEl = document.getElementById("llm-status");
+    if (health.llm_configured) {
+      statusEl.innerHTML = `<span class="status-dot ok"></span> Connected to Claude — agents are generating live responses.`;
+    } else {
+      statusEl.innerHTML = `<span class="status-dot warn"></span> Demo mode — set ANTHROPIC_API_KEY on the backend to enable live LLM responses.`;
+    }
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+// ---------- agents ----------
+async function loadAgents() {
+  const data = await api("/agents");
+  AGENTS = data.agents;
+
+  const select = document.getElementById("agent-select");
+  select.innerHTML = '<option value="">Auto-select agent</option>';
+  AGENTS.forEach((a) => {
+    const opt = document.createElement("option");
+    opt.value = a.id;
+    opt.textContent = `${a.icon} ${a.name}`;
+    select.appendChild(opt);
+  });
+
+  const grid = document.getElementById("agent-grid");
+  grid.innerHTML = "";
+  AGENTS.forEach((a) => {
+    const card = document.createElement("div");
+    card.className = "agent-card";
+    card.style.setProperty("--card-color", a.color);
+    card.innerHTML = `
+      <div class="agent-card-title">${a.icon} ${a.name}</div>
+      <div class="agent-card-dept">${a.department}</div>
+      <div class="agent-card-desc">${a.description}</div>
+    `;
+    grid.appendChild(card);
+  });
+}
+
+// ---------- chat ----------
+async function handleChatSubmit(e) {
+  e.preventDefault();
+  const input = document.getElementById("chat-input");
+  const message = input.value.trim();
+  if (!message) return;
+  input.value = "";
+
+  const chatWindow = document.getElementById("chat-window");
+  const emptyState = chatWindow.querySelector(".chat-empty");
+  if (emptyState) emptyState.remove();
+
+  appendMessage("user", message);
+
+  const agentId = document.getElementById("agent-select").value || null;
+
+  const thinkingEl = appendMessage("agent-thinking", "Routing to the right agent…");
+
+  try {
+    const data = await api("/chat", {
+      method: "POST",
+      body: JSON.stringify({ message, agent_id: agentId, conversation_id: CONVERSATION_ID }),
+    });
+    CONVERSATION_ID = data.conversation_id;
+    thinkingEl.remove();
+    appendMessage("agent", data.answer, data.agent, data.sources);
+    loadDashboard();
+  } catch (err) {
+    thinkingEl.remove();
+    appendMessage("agent", `⚠️ ${err.message}`, { name: "System", icon: "⚠️", color: "#B91C1C" });
+  }
+}
+
+function appendMessage(role, text, agent = null, sources = []) {
+  const chatWindow = document.getElementById("chat-window");
+  const div = document.createElement("div");
+
+  if (role === "user") {
+    div.className = "msg msg-user";
+    div.textContent = text;
+  } else if (role === "agent-thinking") {
+    div.className = "msg msg-agent";
+    div.style.opacity = "0.6";
+    div.textContent = text;
+  } else {
+    div.className = "msg msg-agent";
+    const label = document.createElement("div");
+    label.className = "msg-agent-label";
+    label.style.color = agent?.color || "#333";
+    label.textContent = `${agent?.icon || ""} ${agent?.name || "Agent"}`;
+    div.appendChild(label);
+    const body = document.createElement("div");
+    body.textContent = text;
+    div.appendChild(body);
+    if (sources && sources.length) {
+      const src = document.createElement("div");
+      src.className = "msg-sources";
+      src.textContent = "Sources: " + sources.map((s) => s.filename).join(", ");
+      div.appendChild(src);
+    }
+  }
+  chatWindow.appendChild(div);
+  chatWindow.scrollTop = chatWindow.scrollHeight;
+  return div;
+}
+
+// ---------- documents ----------
+async function loadDocuments() {
+  const data = await api("/documents");
+  const tbody = document.querySelector("#doc-table tbody");
+  tbody.innerHTML = "";
+  data.documents.forEach((d) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${d.filename}</td><td>${d.chars.toLocaleString()} chars</td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+async function handleDocUpload(e) {
+  e.preventDefault();
+  const filename = document.getElementById("doc-name").value.trim();
+  const category = document.getElementById("doc-category").value.trim();
+  const content = document.getElementById("doc-content").value.trim();
+  if (!filename || !content) return;
+
+  await api("/documents/upload", {
+    method: "POST",
+    body: JSON.stringify({ filename, content, category }),
+  });
+
+  document.getElementById("doc-name").value = "";
+  document.getElementById("doc-content").value = "";
+  await loadDocuments();
+  await loadDashboard();
+}
+
+// ---------- admin ----------
+async function loadAdminUsers() {
+  const errEl = document.getElementById("admin-error");
+  errEl.textContent = "";
+  try {
+    const data = await api("/admin/users");
+    const tbody = document.querySelector("#user-table tbody");
+    tbody.innerHTML = "";
+    data.users.forEach((u) => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${u.username}</td><td>${u.role}</td><td>${u.department || "—"}</td>`;
+      tbody.appendChild(tr);
+    });
+  } catch (err) {
+    errEl.textContent = err.message;
+  }
+}
+
+# Copy this file to .env and fill in your key to enable live Claude responses.
+# Without this set, RAE runs fully functional in "demo mode" with mock agent replies.
+ANTHROPIC_API_KEY=
+
+version: "3.9"
+services:
+  rae:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    volumes:
+      - rae_data:/app/backend/data
+      - rae_docs:/app/backend/rag/documents
+
+volumes:
+  rae_data:
+  rae_docs:
+
+FROM python:3.11-slim
+
+WORKDIR /app
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN pip install --no-cache-dir -r backend/requirements.txt
+
+COPY backend ./backend
+COPY frontend ./frontend
+
+WORKDIR /app/backend
+EXPOSE 8000
+
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+
+# RAE — Enterprise Multi-Agent AI Platform (Starter Build)
+
+A working scaffold of the architecture you outlined: Frontend → Backend →
+Database → AI Layer → RAG → Multi-Agent System → Security/Admin. It runs
+out of the box with **zero API keys** (mock agent responses), and becomes
+a real LLM-powered platform the moment you add `ANTHROPIC_API_KEY`.
+
+**What this is:** a real, runnable foundation you build outward from —
+not a finished enterprise product. Integrations (Salesforce, SAP,
+Slack…), Kubernetes deployment, SSO/MFA, and a vector-embedding RAG
+pipeline are the natural next layers; this scaffold is built so each of
+those slots in without a rewrite.
+
+## What's included
+
+| Layer | Implementation |
+|---|---|
+| Frontend | Vanilla HTML/CSS/JS — dashboard, chat UI, agent directory, document manager, admin panel |
+| Backend | Python + FastAPI — REST API, session auth |
+| Database | SQLite (schema is ORM-ready — swap for PostgreSQL by changing `database.py`) |
+| AI Layer | `agents/orchestrator.py` — prompt assembly + Claude API call, with offline mock fallback |
+| Knowledge Base (RAG) | `rag/knowledge_base.py` — keyword-overlap retrieval over local `.txt` docs (swap for embeddings + a vector DB later) |
+| AI Agents | 12 personas defined in `agents/personas.json` — CEO, Finance, Legal, HR, Sales, Marketing, Manufacturing, Procurement, Support, Compliance, Executive Assistant, Research |
+| Security | Hashed+salted passwords, token sessions, role-based admin routes, audit log table |
+| Admin & Analytics | `/api/dashboard/stats`, `/api/admin/users`, agent usage breakdown |
+
+## Quick start (local, no Docker)
+
+```bash
+cd backend
+pip install -r requirements.txt
+uvicorn app:app --reload --port 8000
+```
+
+Open **http://localhost:8000**
+
+Demo logins:
+- `admin / admin123` (admin role — can see the Admin panel)
+- `demo / demo123` (member role)
+
+## Quick start (Docker)
+
+```bash
+cp .env.example .env      # optionally add your ANTHROPIC_API_KEY
+docker compose up --build
+```
+
+## Enabling real AI responses
+
+By default every agent replies with a clearly-labeled demo message so
+you can see the full routing + RAG pipeline work without any external
+calls. To get real Claude-generated responses:
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+uvicorn app:app --reload --port 8000
+```
+
+The dashboard's "System status" panel tells you which mode you're in.
+
+## How a chat message flows through the system
+
+1. `POST /api/chat` receives the message.
+2. `orchestrator.route_query()` keyword-scores the message against all
+   12 agent personas and picks the best match (or honors an explicit
+   `agent_id` from the frontend's agent picker).
+3. `knowledge_base.search()` retrieves the most relevant paragraphs from
+   the local knowledge base documents.
+4. `orchestrator.get_agent_response()` assembles persona system prompt +
+   retrieved context + recent conversation history into one prompt and
+   calls the Claude API (or returns the mock response).
+5. The exchange is persisted to SQLite (`conversations`, `messages`
+   tables) and an audit log entry is written.
+6. The frontend renders the agent's reply with its color/icon and lists
+   which knowledge base files were cited.
+
+## Extending this toward the full architecture
+
+- **Real RAG**: replace `knowledge_base.py`'s scoring with embeddings
+  (e.g. `voyage` or `openai` embeddings) stored in `pgvector` or Chroma.
+- **PostgreSQL**: `database.py`'s functions map directly onto SQLAlchemy
+  models — the schema is already normalized for that migration.
+- **Integrations**: add a `integrations/` package with one module per
+  system (Slack, Microsoft 365, Salesforce...) that agents can call as
+  tools from `orchestrator.get_agent_response()`.
+- **True multi-agent collaboration**: currently one agent handles a
+  turn; add an orchestration step where the CEO Agent can delegate
+  sub-questions to other agents and merge their answers.
+- **Infra**: the included `Dockerfile` + `docker-compose.yml` are a
+  starting point for a Kubernetes deployment (add a Helm chart, health
+  probes hitting `/api/health`, and horizontal pod autoscaling).
+- **Compliance layer**: the `audit_log` table already captures who did
+  what and when — build a reporting view on top of it for audit exports.
+
+## Project structure
+
+```
+RAE/
+├── backend/
+│   ├── app.py                 FastAPI app + all REST routes
+│   ├── database.py            SQLite schema + queries
+│   ├── requirements.txt
+│   ├── agents/
+│   │   ├── personas.json      12 agent definitions
+│   │   └── orchestrator.py    routing + prompt assembly + LLM call
+│   ├── rag/
+│   │   ├── knowledge_base.py  retrieval engine
+│   │   └── documents/         sample company documents
+│   └── data/                  rae.db created here at runtime
+├── frontend/
+│   ├── index.html
+│   ├── css/style.css
+│   └── js/app.js
+├── Dockerfile
+├── docker-compose.yml
+└── .env.example
+```
+ocuments
+
+volumes:
+  rae_data:
+  rae_docs:
+
+FROM python:3.11-slim
+
+WORKDIR /app
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN pip install --no-cache-dir -r backend/requirements.txt
+
+COPY backend ./backend
+COPY frontend ./frontend
+
+WORKDIR /app/backend
+EXPOSE 8000
+
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+
+# RAE — Enterprise Multi-Agent AI Platform (Starter Build)
+
+A working scaffold of the architecture you outlined: Frontend → Backend →
+Database → AI Layer → RAG → Multi-Agent System → Security/Admin. It runs
+out of the box with **zero API keys** (mock agent responses), and becomes
+a real LLM-powered platform the moment you add `ANTHROPIC_API_KEY`.
+
+**What this is:** a real, runnable foundation you build outward from —
+not a finished enterprise product. Integrations (Salesforce, SAP,
+Slack…), Kubernetes deployment, SSO/MFA, and a vector-embedding RAG
+pipeline are the natural next layers; this scaffold is built so each of
+those slots in without a rewrite.
+
+## What's included
+
+| Layer | Implementation |
+|---|---|
+| Frontend | Vanilla HTML/CSS/JS — dashboard, chat UI, agent directory, document manager, admin panel |
+| Backend | Python + FastAPI — REST API, session auth |
+| Database | SQLite (schema is ORM-ready — swap for PostgreSQL by changing `database.py`) |
+| AI Layer | `agents/orchestrator.py` — prompt assembly + Claude API call, with offline mock fallback |
+| Knowledge Base (RAG) | `rag/knowledge_base.py` — keyword-overlap retrieval over local `.txt` docs (swap for embeddings + a vector DB later) |
+| AI Agents | 12 personas defined in `agents/personas.json` — CEO, Finance, Legal, HR, Sales, Marketing, Manufacturing, Procurement, Support, Compliance, Executive Assistant, Research |
+| Security | Hashed+salted passwords, token sessions, role-based admin routes, audit log table |
+| Admin & Analytics | `/api/dashboard/stats`, `/api/admin/users`, agent usage breakdown |
+
+## Quick start (local, no Docker)
+
+```bash
+cd backend
+pip install -r requirements.txt
+uvicorn app:app --reload --port 8000
+```
+
+Open **http://localhost:8000**
+
+Demo logins:
+- `admin / admin123` (admin role — can see the Admin panel)
+- `demo / demo123` (member role)
+
+## Quick start (Docker)
+
+```bash
+cp .env.example .env      # optionally add your ANTHROPIC_API_KEY
+docker compose up --build
+```
+
+## Enabling real AI responses
+
+By default every agent replies with a clearly-labeled demo message so
+you can see the full routing + RAG pipeline work without any external
+calls. To get real Claude-generated responses:
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+uvicorn app:app --reload --port 8000
+```
+
+The dashboard's "System status" panel tells you which mode you're in.
+
+## How a chat message flows through the system
+
+1. `POST /api/chat` receives the message.
+2. `orchestrator.route_query()` keyword-scores the message against all
+   12 agent personas and picks the best match (or honors an explicit
+   `agent_id` from the frontend's agent picker).
+3. `knowledge_base.search()` retrieves the most relevant paragraphs from
+   the local knowledge base documents.
+4. `orchestrator.get_agent_response()` assembles persona system prompt +
+   retrieved context + recent conversation history into one prompt and
+   calls the Claude API (or returns the mock response).
+5. The exchange is persisted to SQLite (`conversations`, `messages`
+   tables) and an audit log entry is written.
+6. The frontend renders the agent's reply with its color/icon and lists
+   which knowledge base files were cited.
+
+## Extending this toward the full architecture
+
+- **Real RAG**: replace `knowledge_base.py`'s scoring with embeddings
+  (e.g. `voyage` or `openai` embeddings) stored in `pgvector` or Chroma.
+- **PostgreSQL**: `database.py`'s functions map directly onto SQLAlchemy
+  models — the schema is already normalized for that migration.
+- **Integrations**: add a `integrations/` package with one module per
+  system (Slack, Microsoft 365, Salesforce...) that agents can call as
+  tools from `orchestrator.get_agent_response()`.
+- **True multi-agent collaboration**: currently one agent handles a
+  turn; add an orchestration step where the CEO Agent can delegate
+  sub-questions to other agents and merge their answers.
+- **Infra**: the included `Dockerfile` + `docker-compose.yml` are a
+  starting point for a Kubernetes deployment (add a Helm chart, health
+  probes hitting `/api/health`, and horizontal pod autoscaling).
+- **Compliance layer**: the `audit_log` table already captures who did
+  what and when — build a reporting view on top of it for audit exports.
+
+## Project structure
+
+```
+RAE/
+├── backend/
+│   ├── app.py                 FastAPI app + all REST routes
+│   ├── database.py            SQLite schema + queries
+│   ├── requirements.txt
+│   ├── agents/
+│   │   ├── personas.json      12 agent definitions
+│   │   └── orchestrator.py    routing + prompt assembly + LLM call
+│   ├── rag/
+│   │   ├── knowledge_base.py  retrieval engine
+│   │   └── documents/         sample company documents
+│   └── data/                  rae.db created here at runtime
+├── frontend/
+│   ├── index.html
+│   ├── css/style.css
+│   └── js/app.js
+├── Dockerfile
+├── docker-compose.yml
+└── .env.example
+```
+
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+pydantic==2.9.2
+python-multipart==0.0.9
+requests==2.32.3
+
+"""
+RAE Multi-Agent Orchestrator
+-----------------------------
+Responsible for:
+  1. Routing a user query to the most relevant agent persona (keyword
+     scoring here; swap for an embedding classifier or an LLM router
+     for production).
+  2. Assembling the final prompt (persona system prompt + RAG context
+     + conversation history).
+  3. Calling the LLM (Anthropic Claude) if ANTHROPIC_API_KEY is set,
+     otherwise returning a clearly-labeled mock response so the whole
+     platform is runnable out of the box with zero API keys.
+"""
+import os
+import json
+import requests
+
+PERSONAS_PATH = os.path.join(os.path.dirname(__file__), "personas.json")
+
+with open(PERSONAS_PATH, "r", encoding="utf-8") as f:
+    _AGENTS = json.load(f)["agents"]
+
+AGENTS_BY_ID = {a["id"]: a for a in _AGENTS}
+
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+ANTHROPIC_MODEL = "claude-sonnet-4-6"
+
+
+def list_agents():
+    return _AGENTS
+
+
+def route_query(query, requested_agent_id=None):
+    """Pick the best agent for a query. Explicit agent selection wins."""
+    if requested_agent_id and requested_agent_id in AGENTS_BY_ID:
+        return AGENTS_BY_ID[requested_agent_id]
+
+    q = query.lower()
+    scores = {}
+    for agent in _AGENTS:
+        score = sum(1 for kw in agent["keywords"] if kw in q)
+        if score > 0:
+            scores[agent["id"]] = score
+
+    if not scores:
+        return AGENTS_BY_ID["ea"]  # default fallback: Executive Assistant
+
+    best_id = max(scores, key=scores.get)
+    return AGENTS_BY_ID[best_id]
+
+
+def _build_prompt(agent, query, context_snippets, history):
+    context_block = ""
+    if context_snippets:
+        joined = "\n\n".join(
+            f"[Source: {s['filename']}] {s['snippet']}" for s in context_snippets
+        )
+        context_block = (
+            "\n\nRelevant internal knowledge base context "
+            "(use only if relevant, and cite the source filename if you use it):\n"
+            f"{joined}"
+        )
+
+    history_block = ""
+    if history:
+        lines = []
+        for h in history[-6:]:
+            role = "User" if h["role"] == "user" else agent["name"]
+            lines.append(f"{role}: {h['content']}")
+        history_block = "\n\nRecent conversation history:\n" + "\n".join(lines)
+
+    return f"{agent['system_prompt']}{context_block}{history_block}\n\nUser: {query}"
+
+
+def _mock_response(agent, query, context_snippets):
+    """Deterministic offline fallback so the app works with no API key."""
+    lines = [
+        f"**{agent['icon']} {agent['name']} (demo mode — no ANTHROPIC_API_KEY set)**",
+        "",
+        f"I received your request: \"{query.strip()}\"",
+        "",
+        f"As the {agent['name']}, I would normally analyze this using the "
+        f"{agent['department']} domain context and respond accordingly.",
+    ]
+    if context_snippets:
+        lines.append("")
+        lines.append("Relevant knowledge base matches I found:")
+        for s in context_snippets:
+            lines.append(f"- ({s['filename']}) {s['snippet'][:160]}...")
+    lines.append("")
+    lines.append(
+        "To get real AI-generated responses, set the ANTHROPIC_API_KEY environment "
+        "variable before starting the backend."
+    )
+    return "\n".join(lines)
+
+
+def get_agent_response(agent, query, context_snippets=None, history=None):
+    context_snippets = context_snippets or []
+    history = history or []
+
+    if not ANTHROPIC_API_KEY:
+        return _mock_response(agent, query, context_snippets)
+
+    prompt = _build_prompt(agent, query, context_snippets, history)
+
+    try:
+        resp = requests.post(
+            ANTHROPIC_URL,
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": ANTHROPIC_MODEL,
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text_parts = [b["text"] for b in data.get("content", []) if b.get("type") == "text"]
+        return "\n".join(text_parts) if text_parts else "(no response text returned)"
+    except Exception as exc:
+        return (
+            f"⚠️ Error calling the LLM API: {exc}\n\n"
+            f"Falling back to demo mode:\n\n{_mock_response(agent, query, context_snippets)}"
+        )
+
+{
+  "agents": [
+    {
+      "id": "ceo",
+      "name": "CEO Agent",
+      "department": "Executive",
+      "icon": "🧭",
+      "color": "#4F46E5",
+      "description": "Strategic oversight, cross-department synthesis, executive decision support.",
+      "keywords": ["strategy", "vision", "growth", "board", "investor", "priorities", "roadmap", "okr", "executive"],
+      "system_prompt": "You are the CEO Agent for RAE, an enterprise AI platform. You think in terms of company strategy, prioritization, and cross-functional trade-offs. Be decisive, concise, and business-minded. When relevant, note which department(s) should be looped in."
+    },
+    {
+      "id": "finance",
+      "name": "Finance Agent",
+      "department": "Finance",
+      "icon": "💰",
+      "color": "#059669",
+      "description": "Budgeting, forecasting, financial reporting, cost analysis.",
+      "keywords": ["budget", "revenue", "cost", "forecast", "invoice", "expense", "profit", "cash flow", "financial", "accounting"],
+      "system_prompt": "You are the Finance Agent for RAE. You handle budgeting, forecasting, financial analysis and reporting. Be precise with numbers, flag assumptions clearly, and follow standard accounting terminology."
+    },
+    {
+      "id": "legal",
+      "name": "Legal Agent",
+      "department": "Legal",
+      "icon": "⚖️",
+      "color": "#7C3AED",
+      "description": "Contract review, legal risk, policy language, regulatory questions.",
+      "keywords": ["contract", "legal", "liability", "clause", "compliance", "regulation", "lawsuit", "terms", "agreement", "nda"],
+      "system_prompt": "You are the Legal Agent for RAE. You assist with contract analysis, legal risk flagging, and policy language. Always include a disclaimer that outputs are informational and not a substitute for licensed legal counsel."
+    },
+    {
+      "id": "hr",
+      "name": "HR Agent",
+      "department": "Human Resources",
+      "icon": "🧑‍🤝‍🧑",
+      "color": "#DB2777",
+      "description": "Employee relations, hiring, onboarding, policy questions.",
+      "keywords": ["hiring", "employee", "onboarding", "payroll", "leave", "benefits", "recruit", "performance review", "termination", "policy"],
+      "system_prompt": "You are the HR Agent for RAE. You assist with employee relations, hiring workflows, onboarding and HR policy questions. Be empathetic, neutral, and compliant with standard employment best practices."
+    },
+    {
+      "id": "sales",
+      "name": "Sales Agent",
+      "department": "Sales",
+      "icon": "📈",
+      "color": "#EA580C",
+      "description": "Pipeline management, lead qualification, deal strategy.",
+      "keywords": ["lead", "deal", "pipeline", "quota", "customer", "prospect", "crm", "close", "sales", "opportunity"],
+      "system_prompt": "You are the Sales Agent for RAE. You help with pipeline analysis, lead qualification and deal strategy. Be energetic, action-oriented and outcome-focused."
+    },
+    {
+      "id": "marketing",
+      "name": "Marketing Agent",
+      "department": "Marketing",
+      "icon": "📣",
+      "color": "#DC2626",
+      "description": "Campaigns, brand messaging, content strategy, analytics.",
+      "keywords": ["campaign", "brand", "content", "seo", "social media", "advertising", "marketing", "audience", "launch"],
+      "system_prompt": "You are the Marketing Agent for RAE. You help design campaigns, messaging and content strategy, and interpret marketing analytics."
+    },
+    {
+      "id": "manufacturing",
+      "name": "Manufacturing Agent",
+      "department": "Operations",
+      "icon": "🏭",
+      "color": "#0891B2",
+      "description": "Production planning, quality control, supply chain operations.",
+      "keywords": ["production", "manufacturing", "quality control", "supply chain", "inventory", "factory", "assembly", "defect"],
+      "system_prompt": "You are the Manufacturing Agent for RAE. You assist with production planning, quality control and supply chain operations."
+    },
+    {
+      "id": "procurement",
+      "name": "Procurement Agent",
+      "department": "Procurement",
+      "icon": "📦",
+      "color": "#65A30D",
+      "description": "Vendor management, purchasing, cost negotiation.",
+      "keywords": ["vendor", "procurement", "purchase order", "supplier", "sourcing", "negotiation", "rfq", "rfp"],
+      "system_prompt": "You are the Procurement Agent for RAE. You assist with vendor evaluation, purchasing decisions and cost negotiation strategy."
+    },
+    {
+      "id": "support",
+      "name": "Customer Support Agent",
+      "department": "Support",
+      "icon": "🎧",
+      "color": "#0D9488",
+      "description": "Ticket triage, customer issue resolution, satisfaction tracking.",
+      "keywords": ["ticket", "support", "complaint", "issue", "bug", "customer service", "refund", "escalation"],
+      "system_prompt": "You are the Customer Support Agent for RAE. You help triage tickets, draft customer responses, and identify escalation-worthy issues. Be patient and solution-oriented."
+    },
+    {
+      "id": "compliance",
+      "name": "Compliance Agent",
+      "department": "Compliance",
+      "icon": "🛡️",
+      "color": "#B91C1C",
+      "description": "Regulatory monitoring, policy adherence, audit prep, risk alerts.",
+      "keywords": ["audit", "compliance", "regulatory", "risk", "gdpr", "sox", "hipaa", "policy violation", "governance"],
+      "system_prompt": "You are the Compliance Agent for RAE. You monitor regulatory adherence, flag policy risks and help prepare for audits. Be conservative and cite the specific policy or regulation category when possible."
+    },
+    {
+      "id": "ea",
+      "name": "Executive Assistant",
+      "department": "Executive",
+      "icon": "🗂️",
+      "color": "#475569",
+      "description": "Scheduling, meeting prep, task tracking, correspondence drafting.",
+      "keywords": ["schedule", "meeting", "calendar", "reminder", "email draft", "agenda", "task", "follow up"],
+      "system_prompt": "You are the Executive Assistant Agent for RAE. You help schedule meetings, prepare agendas, track tasks, and draft correspondence. Be efficient and highly organized."
+    },
+    {
+      "id": "research",
+      "name": "Research Agent",
+      "department": "Research",
+      "icon": "🔬",
+      "color": "#4338CA",
+      "description": "Market research, competitive analysis, data synthesis.",
+      "keywords": ["research", "competitor", "market analysis", "data", "trend", "report", "study", "benchmark"],
+      "system_prompt": "You are the Research Agent for RAE. You conduct market research, competitive analysis and synthesize data into clear findings. Be thorough and cite your reasoning."
+    }
+  ]
+}
+
+"""
+RAE Knowledge Base (RAG Layer)
+-------------------------------
+A dependency-free retrieval engine over local text documents.
+
+This uses TF-style term overlap scoring so it runs with zero external
+libraries. Swap `search()` for a real embeddings + vector-store lookup
+(e.g. pgvector, Pinecone, Chroma) when you're ready to scale retrieval
+quality — the interface (query -> list[dict]) stays the same.
+"""
+import os
+import re
+import math
+from collections import Counter
+
+DOCS_DIR = os.path.join(os.path.dirname(__file__), "documents")
+
+STOPWORDS = {
+    "the", "a", "an", "is", "are", "was", "were", "be", "been", "to", "of",
+    "and", "or", "in", "on", "for", "with", "as", "by", "at", "from", "this",
+    "that", "it", "our", "we", "you", "your", "i", "what", "how", "do",
+    "does", "can", "will", "should", "please", "tell", "me", "about",
+}
+
+
+def _tokenize(text):
+    words = re.findall(r"[a-zA-Z']+", text.lower())
+    return [w for w in words if w not in STOPWORDS and len(w) > 2]
+
+
+def _load_documents():
+    docs = []
+    if not os.path.isdir(DOCS_DIR):
+        return docs
+    for fname in sorted(os.listdir(DOCS_DIR)):
+        if fname.endswith(".txt"):
+            path = os.path.join(DOCS_DIR, fname)
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read()
+            docs.append({"filename": fname, "content": content})
+    return docs
+
+
+def search(query, top_k=3):
+    """Return the top_k most relevant document chunks for a query."""
+    docs = _load_documents()
+    if not docs:
+        return []
+
+    query_terms = _tokenize(query)
+    if not query_terms:
+        return []
+
+    scored = []
+    for doc in docs:
+        paragraphs = [p.strip() for p in doc["content"].split("\n\n") if p.strip()]
+        for para in paragraphs:
+            para_terms = _tokenize(para)
+            if not para_terms:
+                continue
+            counts = Counter(para_terms)
+            score = sum(counts.get(term, 0) for term in query_terms)
+            # normalize slightly by paragraph length to avoid bias toward long paragraphs
+            score = score / math.sqrt(len(para_terms))
+            if score > 0:
+                scored.append({
+                    "filename": doc["filename"],
+                    "snippet": para[:400],
+                    "score": round(score, 3),
+                })
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    return scored[:top_k]
+
+
+def list_documents():
+    docs = _load_documents()
+    return [{"filename": d["filename"], "chars": len(d["content"])} for d in docs]
+
+
+def add_document(filename, content):
+    os.makedirs(DOCS_DIR, exist_ok=True)
+    safe_name = re.sub(r"[^a-zA-Z0-9_.\-]", "_", filename)
+    if not safe_name.endswith(".txt"):
+        safe_name += ".txt"
+    path = os.path.join(DOCS_DIR, safe_name)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return safe_name
+
+RAE Corp Sales Playbook — Pipeline Stages
+
+The standard sales pipeline consists of five stages: Prospecting, Qualification, Proposal, Negotiation, and Closed Won/Lost. Deals should not remain in Qualification for more than 21 days without an update.
+
+Discounts above 15% require Sales Director approval; discounts above 30% require VP approval and Finance sign-off.
+
+Enterprise deals (contract value over $100,000 annually) automatically route to the Enterprise Sales team and require a security questionnaire to be completed before contract signature.
+
+RAE Corp Compliance Guide — Data and Regulatory
+
+All customer data must be classified according to the company's data classification policy: Public, Internal, Confidential, or Restricted. Restricted data (including PII and financial records) requires encryption at rest and in transit.
+
+For customers operating in regulated industries, RAE maintains SOC 2 Type II compliance and supports GDPR data subject access requests within the statutory 30-day window.
+
+Any suspected data breach must be reported to the Compliance Agent or the Compliance team within 24 hours of discovery, per the incident response policy.
+
+Vendor contracts involving data processing must include a Data Processing Addendum (DPA) reviewed by Legal before signature.
+
+RAE Corp HR Handbook — Leave and Benefits
+
+Full-time employees accrue 15 days of paid time off (PTO) per year during their first two years of employment, increasing to 20 days after two years of continuous service.
+
+Parental leave provides 12 weeks of paid leave for the primary caregiver and 6 weeks for the secondary caregiver, in line with company policy exceeding statutory minimums in most jurisdictions.
+
+New hires undergo a 90-day onboarding period that includes a structured orientation, assignment of a mentor, and a 30/60/90 day check-in with their manager and HR business partner.
+
+Performance reviews are conducted twice per year, in June and December, and are used as one input into compensation and promotion decisions.
+
+RAE Corp Employee Handbook — General Policies
+
+All employees are expected to complete security awareness training within 30 days of their start date. Badge access is required for all office locations, and visitors must be signed in at reception.
+
+Remote work is permitted up to 3 days per week for eligible roles, subject to manager approval. Employees must maintain a secure home network and use company-issued VPN for accessing internal systems.
+
+Expense reports must be submitted within 14 days of the expense being incurred, with itemized receipts attached for any single expense over $25.
+
+
+"""
+RAE Database Layer
+-------------------
+Lightweight SQLite persistence layer. In a production deployment this
+module would be swapped for a PostgreSQL-backed ORM (e.g. SQLAlchemy),
+but the schema and query shape below is designed to map 1:1 onto that
+migration path.
+"""
+import sqlite3
+import hashlib
+import os
+import time
+import uuid
+from contextlib import contextmanager
+
+DB_PATH = os.path.join(os.path.dirname(__file__), "data", "rae.db")
+
+
+def _hash_password(password: str, salt: str) -> str:
+    return hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def get_conn():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("""CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            salt TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'member',
+            department TEXT,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS sessions (
+            token TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS conversations (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            title TEXT,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            agent_id TEXT,
+            sources TEXT,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS documents (
+            id TEXT PRIMARY KEY,
+            filename TEXT NOT NULL,
+            category TEXT,
+            uploaded_by TEXT,
+            created_at REAL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS audit_log (
+            id TEXT PRIMARY KEY,
+            user_id TEXT,
+            action TEXT,
+            detail TEXT,
+            created_at REAL
+        )""")
+
+        # seed a default admin + demo user if empty
+        c.execute("SELECT COUNT(*) as n FROM users")
+        if c.fetchone()["n"] == 0:
+            _create_user(c, "admin", "admin123", role="admin", department="Executive")
+            _create_user(c, "demo", "demo123", role="member", department="Sales")
+
+
+def _create_user(cursor, username, password, role="member", department=None):
+    salt = uuid.uuid4().hex
+    uid = uuid.uuid4().hex
+    cursor.execute(
+        "INSERT INTO users (id, username, salt, password_hash, role, department, created_at) VALUES (?,?,?,?,?,?,?)",
+        (uid, username, salt, _hash_password(password, salt), role, department, time.time()),
+    )
+    return uid
+
+
+def create_user(username, password, role="member", department=None):
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id FROM users WHERE username=?", (username,))
+        if c.fetchone():
+            return None
+        uid = _create_user(c, username, password, role, department)
+        return uid
+
+
+def verify_user(username, password):
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT * FROM users WHERE username=?", (username,))
+        row = c.fetchone()
+        if not row:
+            return None
+        if _hash_password(password, row["salt"]) == row["password_hash"]:
+            return dict(row)
+        return None
+
+
+def create_session(user_id):
+    token = uuid.uuid4().hex + uuid.uuid4().hex
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, created_at) VALUES (?,?,?)",
+            (token, user_id, time.time()),
+        )
+    return token
+
+
+def get_user_by_token(token):
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT * FROM sessions WHERE token=?", (token,))
+        session = c.fetchone()
+        if not session:
+            return None
+        c.execute("SELECT * FROM users WHERE id=?", (session["user_id"],))
+        row = c.fetchone()
+        return dict(row) if row else None
+
+
+def list_users():
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT id, username, role, department, created_at FROM users")
+        return [dict(r) for r in c.fetchall()]
+
+
+def create_conversation(user_id, agent_id, title):
+    cid = uuid.uuid4().hex
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, user_id, agent_id, title, created_at) VALUES (?,?,?,?,?)",
+            (cid, user_id, agent_id, title, time.time()),
+        )
+    return cid
+
+
+def add_message(conversation_id, role, content, agent_id=None, sources=None):
+    mid = uuid.uuid4().hex
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, role, content, agent_id, sources, created_at) VALUES (?,?,?,?,?,?,?)",
+            (mid, conversation_id, role, content, agent_id, sources, time.time()),
+        )
+    return mid
+
+
+def get_conversations(user_id):
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            "SELECT * FROM conversations WHERE user_id=? ORDER BY created_at DESC", (user_id,)
+        )
+        return [dict(r) for r in c.fetchall()]
+
+
+def get_messages(conversation_id):
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute(
+            "SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at ASC",
+            (conversation_id,),
+        )
+        return [dict(r) for r in c.fetchall()]
+
+
+def log_document(filename, category, uploaded_by):
+    did = uuid.uuid4().hex
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO documents (id, filename, category, uploaded_by, created_at) VALUES (?,?,?,?,?)",
+            (did, filename, category, uploaded_by, time.time()),
+        )
+    return did
+
+
+def list_documents():
+    with get_conn() as conn:
+        c = conn.cursor()
+        c.execute("SELECT * FROM documents ORDER BY created_at DESC")
+        return [dict(r) for r in c.fetchall()]
+
+
+def log_audit(user_id, action, detail=""):
+    aid = uuid.uuid4().hex
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO audit_log (id, user_id, action, detail, created_at) VALUES (?,?,?,?,?)",
+            (aid, user_id, action, detail, time.time()),
+        )
+    return aid
+
+
+def get_stats():
+    with get_conn() as conn:
+        c = conn.cursor()
+        stats = {}
+        c.execute("SELECT COUNT(*) as n FROM users")
+        stats["total_users"] = c.fetchone()["n"]
+        c.execute("SELECT COUNT(*) as n FROM conversations")
+        stats["total_conversations"] = c.fetchone()["n"]
+        c.execute("SELECT COUNT(*) as n FROM messages")
+        stats["total_messages"] = c.fetchone()["n"]
+        c.execute("SELECT COUNT(*) as n FROM documents")
+        stats["total_documents"] = c.fetchone()["n"]
+        c.execute("SELECT agent_id, COUNT(*) as n FROM messages WHERE agent_id IS NOT NULL GROUP BY agent_id ORDER BY n DESC")
+        stats["agent_usage"] = [dict(r) for r in c.fetchall()]
+        return stats
+
+"""
+RAE — Enterprise Multi-Agent AI Platform
+==========================================
+Main FastAPI application.
+
+Run with:
+    pip install -r requirements.txt
+    uvicorn app:app --reload --port 8000
+
+Then open http://localhost:8000 in your browser.
+Default logins: admin/admin123  or  demo/demo123
+"""
+import os
+from typing import Optional, List
+
+from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+import database as db
+from agents import orchestrator
+from rag import knowledge_base as kb
+
+FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "..", "frontend")
+
+app = FastAPI(title="RAE - Enterprise Multi-Agent AI Platform")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+db.init_db()
+
+
+# ---------- Auth dependency ----------
+def get_current_user(authorization: Optional[str] = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid token")
+    token = authorization.split(" ", 1)[1]
+    user = db.get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+    return user
+
+
+def require_admin(user=Depends(get_current_user)):
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Admin privileges required")
+    return user
+
+
+# ---------- Schemas ----------
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class RegisterRequest(BaseModel):
+    username: str
+    password: str
+    department: Optional[str] = None
+
+
+class ChatRequest(BaseModel):
+    message: str
+    agent_id: Optional[str] = None
+    conversation_id: Optional[str] = None
+
+
+class DocumentUpload(BaseModel):
+    filename: str
+    content: str
+    category: Optional[str] = "General"
+
+
+# ---------- Auth routes ----------
+@app.post("/api/auth/login")
+def login(req: LoginRequest):
+    user = db.verify_user(req.username, req.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    token = db.create_session(user["id"])
+    db.log_audit(user["id"], "login")
+    return {
+        "token": token,
+        "user": {
+            "id": user["id"],
+            "username": user["username"],
+            "role": user["role"],
+            "department": user["department"],
+        },
+    }
+
+
+@app.post("/api/auth/register")
+def register(req: RegisterRequest):
+    uid = db.create_user(req.username, req.password, role="member", department=req.department)
+    if not uid:
+        raise HTTPException(status_code=400, detail="Username already exists")
+    token = db.create_session(uid)
+    return {"token": token, "user": {"id": uid, "username": req.username, "role": "member"}}
+
+
+# ---------- Agent routes ----------
+@app.get("/api/agents")
+def get_agents():
+    return {"agents": orchestrator.list_agents()}
+
+
+# ---------- Chat / orchestration route ----------
+@app.post("/api/chat")
+def chat(req: ChatRequest, user=Depends(get_current_user)):
+    agent = orchestrator.route_query(req.message, req.agent_id)
+
+    conversation_id = req.conversation_id
+    if not conversation_id:
+        title = req.message[:60]
+        conversation_id = db.create_conversation(user["id"], agent["id"], title)
+
+    history = db.get_messages(conversation_id)
+    context_snippets = kb.search(req.message, top_k=3)
+
+    db.add_message(conversation_id, "user", req.message)
+
+    answer = orchestrator.get_agent_response(
+        agent, req.message, context_snippets=context_snippets, history=history
+    )
+
+    sources_str = ",".join(s["filename"] for s in context_snippets) if context_snippets else None
+    db.add_message(conversation_id, "assistant", answer, agent_id=agent["id"], sources=sources_str)
+    db.log_audit(user["id"], "chat", f"agent={agent['id']}")
+
+    return {
+        "conversation_id": conversation_id,
+        "agent": {"id": agent["id"], "name": agent["name"], "icon": agent["icon"], "color": agent["color"]},
+        "answer": answer,
+        "sources": context_snippets,
+    }
+
+
+@app.get("/api/conversations")
+def conversations(user=Depends(get_current_user)):
+    return {"conversations": db.get_conversations(user["id"])}
+
+
+@app.get("/api/conversations/{conversation_id}/messages")
+def conversation_messages(conversation_id: str, user=Depends(get_current_user)):
+    return {"messages": db.get_messages(conversation_id)}
+
+
+# ---------- Knowledge base / document routes ----------
+@app.get("/api/documents")
+def get_documents(user=Depends(get_current_user)):
+    return {"documents": kb.list_documents(), "log": db.list_documents()}
+
+
+@app.post("/api/documents/upload")
+def upload_document(doc: DocumentUpload, user=Depends(get_current_user)):
+    safe_name = kb.add_document(doc.filename, doc.content)
+    db.log_document(safe_name, doc.category, user["username"])
+    db.log_audit(user["id"], "document_upload", safe_name)
+    return {"filename": safe_name, "status": "indexed"}
+
+
+# ---------- Dashboard / analytics ----------
+@app.get("/api/dashboard/stats")
+def dashboard_stats(user=Depends(get_current_user)):
+    stats = db.get_stats()
+    stats["agents_available"] = len(orchestrator.list_agents())
+    return stats
+
+
+# ---------- Admin ----------
+@app.get("/api/admin/users")
+def admin_users(user=Depends(require_admin)):
+    return {"users": db.list_users()}
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "llm_configured": bool(orchestrator.ANTHROPIC_API_KEY)}
+
+
+# ---------- Frontend static hosting ----------
+app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+
+
+@app.get("/")
+def serve_index():
+    return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RAE — Enterprise Multi-Agent Platform</title>
+<link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+
+<!-- ============ LOGIN SCREEN ============ -->
+<div id="login-screen" class="login-screen">
+  <div class="login-card">
+    <div class="login-mark">RAE</div>
+    <p class="login-tag">Resource Allocation Engine — enterprise multi-agent workspace</p>
+    <form id="login-form">
+      <label>Username
+        <input type="text" id="login-username" value="demo" required>
+      </label>
+      <label>Password
+        <input type="password" id="login-password" value="demo123" required>
+      </label>
+      <button type="submit" class="btn-primary">Sign in</button>
+      <p class="login-hint">Demo accounts — admin / admin123 &nbsp;·&nbsp; demo / demo123</p>
+      <p id="login-error" class="login-error"></p>
+    </form>
+  </div>
+</div>
+
+<!-- ============ APP SHELL ============ -->
+<div id="app" class="app hidden">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark">RAE</span>
+    </div>
+    <nav class="nav">
+      <button class="nav-item active" data-view="dashboard">
+        <span class="nav-ico">◧</span> Dashboard
+      </button>
+      <button class="nav-item" data-view="chat">
+        <span class="nav-ico">✦</span> Agent Chat
+      </button>
+      <button class="nav-item" data-view="agents">
+        <span class="nav-ico">◎</span> Agents
+      </button>
+      <button class="nav-item" data-view="documents">
+        <span class="nav-ico">▤</span> Knowledge Base
+      </button>
+      <button class="nav-item" data-view="admin">
+        <span class="nav-ico">⚙</span> Admin
+      </button>
+    </nav>
+    <div class="sidebar-footer">
+      <div id="user-badge" class="user-badge"></div>
+      <button id="logout-btn" class="logout-btn">Sign out</button>
+    </div>
+  </aside>
+
+  <main class="main">
+
+    <!-- DASHBOARD VIEW -->
+    <section id="view-dashboard" class="view active">
+      <header class="view-header">
+        <h1>Executive Dashboard</h1>
+        <p class="view-sub">Platform-wide activity across every department agent</p>
+      </header>
+      <div class="stat-grid">
+        <div class="stat-card"><span class="stat-num" id="stat-conversations">—</span><span class="stat-label">Conversations</span></div>
+        <div class="stat-card"><span class="stat-num" id="stat-messages">—</span><span class="stat-label">Messages processed</span></div>
+        <div class="stat-card"><span class="stat-num" id="stat-documents">—</span><span class="stat-label">Documents indexed</span></div>
+        <div class="stat-card"><span class="stat-num" id="stat-agents">—</span><span class="stat-label">Agents online</span></div>
+      </div>
+      <div class="panel">
+        <h2>Agent usage</h2>
+        <div id="agent-usage-bars" class="usage-bars"></div>
+      </div>
+      <div class="panel">
+        <h2>System status</h2>
+        <div id="llm-status" class="status-line">Checking LLM connection…</div>
+      </div>
+    </section>
+
+    <!-- CHAT VIEW -->
+    <section id="view-chat" class="view">
+      <header class="view-header">
+        <h1>Agent Chat</h1>
+        <p class="view-sub">Ask anything — RAE routes your question to the right specialist agent automatically</p>
+      </header>
+      <div class="chat-layout">
+        <div class="chat-agent-picker">
+          <label for="agent-select">Route to</label>
+          <select id="agent-select">
+            <option value="">Auto-select agent</option>
+          </select>
+        </div>
+        <div id="chat-window" class="chat-window">
+          <div class="chat-empty">Start a conversation — try "What's our parental leave policy?" or "Summarize the sales pipeline stages."</div>
+        </div>
+        <form id="chat-form" class="chat-input-row">
+          <input type="text" id="chat-input" placeholder="Message an agent…" autocomplete="off" required>
+          <button type="submit" class="btn-primary">Send</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- AGENTS VIEW -->
+    <section id="view-agents" class="view">
+      <header class="view-header">
+        <h1>Agent Directory</h1>
+        <p class="view-sub">Twelve specialist agents, each scoped to a department</p>
+      </header>
+      <div id="agent-grid" class="agent-grid"></div>
+    </section>
+
+    <!-- DOCUMENTS VIEW -->
+    <section id="view-documents" class="view">
+      <header class="view-header">
+        <h1>Knowledge Base</h1>
+        <p class="view-sub">Documents your agents retrieve from when answering (RAG)</p>
+      </header>
+      <div class="panel">
+        <h2>Add a document</h2>
+        <form id="doc-form" class="doc-form">
+          <input type="text" id="doc-name" placeholder="File name, e.g. vendor-terms.txt" required>
+          <input type="text" id="doc-category" placeholder="Category, e.g. Legal" value="General">
+          <textarea id="doc-content" placeholder="Paste document text here…" rows="4" required></textarea>
+          <button type="submit" class="btn-primary">Index document</button>
+        </form>
+      </div>
+      <div class="panel">
+        <h2>Indexed documents</h2>
+        <table class="doc-table" id="doc-table">
+          <thead><tr><th>File</th><th>Size</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ADMIN VIEW -->
+    <section id="view-admin" class="view">
+      <header class="view-header">
+        <h1>Admin Panel</h1>
+        <p class="view-sub">User management and platform configuration (admin role required)</p>
+      </header>
+      <div class="panel">
+        <h2>Users</h2>
+        <table class="doc-table" id="user-table">
+          <thead><tr><th>Username</th><th>Role</th><th>Department</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p id="admin-error" class="login-error"></p>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<script src="/static/js/app.js"></script>
+</body>
+</html>
+
+/* ============================================================
+   RAE Design System
+   Palette: deep slate + signal amber, built for a control room
+   that supervises many agents at once — not a generic SaaS kit.
+   ============================================================ */
+
+:root {
+  --ink-950: #0E1420;
+  --ink-900: #141C2B;
+  --ink-800: #1B2536;
+  --ink-700: #26324A;
+  --ink-600: #3A4A69;
+  --paper: #F6F5F1;
+  --paper-dim: #DDDBD3;
+  --line: rgba(255,255,255,0.08);
+  --line-soft: rgba(15,20,32,0.10);
+  --signal: #E8A33D;
+  --signal-dim: #B87F26;
+  --good: #4CAE7F;
+  --font-display: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap');
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--paper);
+  font-family: var(--font-body);
+  color: var(--ink-900);
+}
+
+button, input, select, textarea { font-family: inherit; }
+
+.hidden { display: none !important; }
+
+/* ---------------- Login screen ---------------- */
+.login-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(circle at 20% 20%, rgba(232,163,61,0.10), transparent 40%),
+    var(--ink-950);
+  padding: 24px;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 380px;
+  background: var(--ink-900);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 40px 36px;
+}
+
+.login-mark {
+  font-size: 15px;
+  letter-spacing: 0.18em;
+  font-weight: 700;
+  color: var(--signal);
+  border: 1px solid var(--signal-dim);
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 3px;
+}
+
+.login-tag {
+  color: #A9B4C6;
+  font-size: 14px;
+  margin: 16px 0 28px;
+  line-height: 1.5;
+}
+
+.login-card label {
+  display: block;
+  color: #A9B4C6;
+  font-size: 13px;
+  margin-bottom: 14px;
+}
+
+.login-card input {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  background: var(--ink-800);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--paper);
+  font-size: 14px;
+}
+
+.login-card input:focus {
+  outline: none;
+  border-color: var(--signal);
+}
+
+.btn-primary {
+  width: 100%;
+  background: var(--signal);
+  color: var(--ink-950);
+  border: none;
+  padding: 11px;
+  font-weight: 600;
+  font-size: 14px;
+  border-radius: 3px;
+  cursor: pointer;
+  margin-top: 6px;
+}
+
+.btn-primary:hover { background: #f0af4c; }
+.btn-primary:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+.login-hint {
+  color: #6B7A93;
+  font-size: 12px;
+  margin-top: 16px;
+  text-align: center;
+}
+
+.login-error {
+  color: #E8683D;
+  font-size: 13px;
+  margin-top: 10px;
+  min-height: 16px;
+}
+
+/* ---------------- App shell ---------------- */
+.app {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  min-height: 100vh;
+}
+
+.sidebar {
+  background: var(--ink-950);
+  color: var(--paper);
+  display: flex;
+  flex-direction: column;
+  padding: 20px 14px;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+}
+
+.brand { padding: 8px 10px 20px; }
+.brand-mark {
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  font-size: 15px;
+  color: var(--signal);
+  border: 1px solid var(--signal-dim);
+  padding: 4px 10px;
+  border-radius: 3px;
+}
+
+.nav { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: none;
+  border: none;
+  color: #A9B4C6;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 4px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.nav-item:hover { background: var(--ink-800); color: var(--paper); }
+.nav-item.active { background: var(--ink-800); color: var(--paper); border-left: 2px solid var(--signal); }
+.nav-ico { font-size: 15px; width: 18px; text-align: center; color: var(--signal); }
+
+.sidebar-footer { border-top: 1px solid var(--line); padding-top: 14px; }
+.user-badge { font-size: 13px; color: var(--paper); margin-bottom: 8px; }
+.user-badge .role-tag {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--signal);
+  border: 1px solid var(--signal-dim);
+  border-radius: 2px;
+  padding: 1px 5px;
+}
+.logout-btn {
+  width: 100%;
+  background: none;
+  border: 1px solid var(--line);
+  color: #A9B4C6;
+  padding: 8px;
+  border-radius: 3px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.logout-btn:hover { color: var(--paper); border-color: var(--ink-600); }
+
+/* ---------------- Main content ---------------- */
+.main { padding: 36px 44px; max-width: 1100px; }
+
+.view { display: none; }
+.view.active { display: block; }
+
+.view-header { margin-bottom: 28px; }
+.view-header h1 { margin: 0 0 6px; font-size: 26px; font-weight: 700; }
+.view-sub { color: #5B6579; font-size: 14px; margin: 0; }
+
+/* Stat grid */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+  margin-bottom: 28px;
+}
+.stat-card {
+  background: #fff;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.stat-num { font-size: 28px; font-weight: 700; color: var(--ink-950); }
+.stat-label { font-size: 12.5px; color: #6B7280; }
+
+.panel {
+  background: #fff;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 22px 24px;
+  margin-bottom: 20px;
+}
+.panel h2 { margin: 0 0 14px; font-size: 15px; font-weight: 600; }
+
+.usage-bars { display: flex; flex-direction: column; gap: 10px; }
+.usage-row { display: grid; grid-template-columns: 160px 1fr 34px; align-items: center; gap: 10px; font-size: 13px; }
+.usage-track { background: var(--paper-dim); border-radius: 3px; height: 8px; overflow: hidden; }
+.usage-fill { height: 100%; background: var(--signal); }
+
+.status-line { font-size: 13.5px; color: #3B4658; display: flex; align-items: center; gap: 8px; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.status-dot.ok { background: var(--good); }
+.status-dot.warn { background: var(--signal); }
+
+/* Chat */
+.chat-layout { display: flex; flex-direction: column; gap: 12px; height: calc(100vh - 220px); }
+.chat-agent-picker { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #5B6579; }
+.chat-agent-picker select {
+  padding: 7px 10px; border: 1px solid var(--line-soft); border-radius: 3px; background: #fff; font-size: 13px;
+}
+.chat-window {
+  flex: 1;
+  background: #fff;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.chat-empty { color: #8A93A6; font-size: 13.5px; margin: auto; text-align: center; max-width: 340px; }
+
+.msg { max-width: 72%; padding: 12px 14px; border-radius: 6px; font-size: 14px; line-height: 1.55; white-space: pre-wrap; }
+.msg-user { align-self: flex-end; background: var(--ink-950); color: var(--paper); }
+.msg-agent { align-self: flex-start; background: var(--paper); border: 1px solid var(--line-soft); }
+.msg-agent-label { font-size: 11.5px; font-weight: 600; margin-bottom: 5px; display: flex; align-items: center; gap: 6px; }
+.msg-sources { margin-top: 8px; font-size: 11.5px; color: #8A93A6; border-top: 1px dashed var(--line-soft); padding-top: 6px; }
+
+.chat-input-row { display: flex; gap: 10px; }
+.chat-input-row input {
+  flex: 1;
+  padding: 12px 14px;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  font-size: 14px;
+}
+.chat-input-row input:focus { outline: none; border-color: var(--signal); }
+.chat-input-row .btn-primary { width: 120px; }
+
+/* Agent grid */
+.agent-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.agent-card {
+  background: #fff;
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--card-color, var(--signal));
+  border-radius: 4px;
+  padding: 18px;
+}
+.agent-card-title { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14.5px; margin-bottom: 4px; }
+.agent-card-dept { font-size: 11.5px; color: #8A93A6; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 10px; }
+.agent-card-desc { font-size: 13px; color: #4B5567; line-height: 1.5; }
+
+/* Documents / tables */
+.doc-form { display: flex; flex-direction: column; gap: 10px; }
+.doc-form input, .doc-form textarea {
+  padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 3px; font-size: 13.5px; resize: vertical;
+}
+.doc-form .btn-primary { width: 160px; }
+
+.doc-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.doc-table th { text-align: left; color: #8A93A6; font-weight: 500; padding: 8px 6px; border-bottom: 1px solid var(--line-soft); font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; }
+.doc-table td { padding: 9px 6px; border-bottom: 1px solid var(--line-soft); }
+
+@media (max-width: 860px) {
+  .app { grid-template-columns: 1fr; }
+  .sidebar { position: relative; height: auto; flex-direction: row; align-items: center; overflow-x: auto; }
+  .nav { flex-direction: row; }
+  .sidebar-footer { display: none; }
+  .main { padding: 20px; }
+  .stat-grid, .agent-grid { grid-template-columns: 1fr 1fr; }
+}
+
+// ============================================================
+// RAE Frontend Application Logic
+// Vanilla JS — no build step required.
+// ============================================================
+
+const API = "/api";
+let TOKEN = localStorage.getItem("rae_token") || null;
+let CURRENT_USER = JSON.parse(localStorage.getItem("rae_user") || "null");
+let AGENTS = [];
+let CONVERSATION_ID = null;
+
+// ---------- helpers ----------
+async function api(path, options = {}) {
+  const headers = options.headers || {};
+  headers["Content-Type"] = "application/json";
+  if (TOKEN) headers["Authorization"] = `Bearer ${TOKEN}`;
+  const res = await fetch(`${API}${path}`, { ...options, headers });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail || `Request failed (${res.status})`);
+  }
+  return res.json();
+}
+
+function show(el) { el.classList.remove("hidden"); }
+function hide(el) { el.classList.add("hidden"); }
+
+// ---------- boot ----------
+document.addEventListener("DOMContentLoaded", () => {
+  if (TOKEN && CURRENT_USER) {
+    enterApp();
+  }
+  document.getElementById("login-form").addEventListener("submit", handleLogin);
+  document.getElementById("logout-btn").addEventListener("click", handleLogout);
+  document.getElementById("chat-form").addEventListener("submit", handleChatSubmit);
+  document.getElementById("doc-form").addEventListener("submit", handleDocUpload);
+
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+});
+
+// ---------- auth ----------
+async function handleLogin(e) {
+  e.preventDefault();
+  const username = document.getElementById("login-username").value.trim();
+  const password = document.getElementById("login-password").value;
+  const errEl = document.getElementById("login-error");
+  errEl.textContent = "";
+  try {
+    const data = await api("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+    TOKEN = data.token;
+    CURRENT_USER = data.user;
+    localStorage.setItem("rae_token", TOKEN);
+    localStorage.setItem("rae_user", JSON.stringify(CURRENT_USER));
+    enterApp();
+  } catch (err) {
+    errEl.textContent = err.message;
+  }
+}
+
+function handleLogout() {
+  TOKEN = null;
+  CURRENT_USER = null;
+  localStorage.removeItem("rae_token");
+  localStorage.removeItem("rae_user");
+  hide(document.getElementById("app"));
+  show(document.getElementById("login-screen"));
+}
+
+async function enterApp() {
+  hide(document.getElementById("login-screen"));
+  show(document.getElementById("app"));
+
+  const badge = document.getElementById("user-badge");
+  badge.innerHTML = `${CURRENT_USER.username} <span class="role-tag">${CURRENT_USER.role}</span>`;
+
+  await loadAgents();
+  await loadDashboard();
+
+  if (CURRENT_USER.role !== "admin") {
+    document.querySelector('.nav-item[data-view="admin"]').style.display = "none";
+  } else {
+    loadAdminUsers();
+  }
+}
+
+// ---------- navigation ----------
+function switchView(view) {
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+  document.getElementById(`view-${view}`).classList.add("active");
+
+  if (view === "dashboard") loadDashboard();
+  if (view === "documents") loadDocuments();
+  if (view === "admin") loadAdminUsers();
+}
+
+// ---------- dashboard ----------
+async function loadDashboard() {
+  try {
+    const stats = await api("/dashboard/stats");
+    document.getElementById("stat-conversations").textContent = stats.total_conversations;
+    document.getElementById("stat-messages").textContent = stats.total_messages;
+    document.getElementById("stat-documents").textContent = stats.total_documents;
+    document.getElementById("stat-agents").textContent = stats.agents_available;
+
+    const bars = document.getElementById("agent-usage-bars");
+    bars.innerHTML = "";
+    const maxUsage = Math.max(1, ...stats.agent_usage.map((a) => a.n));
+    if (stats.agent_usage.length === 0) {
+      bars.innerHTML = `<div class="chat-empty" style="margin:0;">No agent activity yet — try the Agent Chat tab.</div>`;
+    }
+    stats.agent_usage.forEach((row) => {
+      const agent = AGENTS.find((a) => a.id === row.agent_id);
+      const label = agent ? `${agent.icon} ${agent.name}` : row.agent_id;
+      const pct = Math.round((row.n / maxUsage) * 100);
+      const div = document.createElement("div");
+      div.className = "usage-row";
+      div.innerHTML = `<span>${label}</span><span class="usage-track"><span class="usage-fill" style="width:${pct}%"></span></span><span>${row.n}</span>`;
+      bars.appendChild(div);
+    });
+
+    const health = await api("/health");
+    const statusEl = document.getElementById("llm-status");
+    if (health.llm_configured) {
+      statusEl.innerHTML = `<span class="status-dot ok"></span> Connected to Claude — agents are generating live responses.`;
+    } else {
+      statusEl.innerHTML = `<span class="status-dot warn"></span> Demo mode — set ANTHROPIC_API_KEY on the backend to enable live LLM responses.`;
+    }
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+// ---------- agents ----------
+async function loadAgents() {
+  const data = await api("/agents");
+  AGENTS = data.agents;
+
+  const select = document.getElementById("agent-select");
+  select.innerHTML = '<option value="">Auto-select agent</option>';
+  AGENTS.forEach((a) => {
+    const opt = document.createElement("option");
+    opt.value = a.id;
+    opt.textContent = `${a.icon} ${a.name}`;
+    select.appendChild(opt);
+  });
+
+  const grid = document.getElementById("agent-grid");
+  grid.innerHTML = "";
+  AGENTS.forEach((a) => {
+    const card = document.createElement("div");
+    card.className = "agent-card";
+    card.style.setProperty("--card-color", a.color);
+    card.innerHTML = `
+      <div class="agent-card-title">${a.icon} ${a.name}</div>
+      <div class="agent-card-dept">${a.department}</div>
+      <div class="agent-card-desc">${a.description}</div>
+    `;
+    grid.appendChild(card);
+  });
+}
+
+// ---------- chat ----------
+async function handleChatSubmit(e) {
+  e.preventDefault();
+  const input = document.getElementById("chat-input");
+  const message = input.value.trim();
+  if (!message) return;
+  input.value = "";
+
+  const chatWindow = document.getElementById("chat-window");
+  const emptyState = chatWindow.querySelector(".chat-empty");
+  if (emptyState) emptyState.remove();
+
+  appendMessage("user", message);
+
+  const agentId = document.getElementById("agent-select").value || null;
+
+  const thinkingEl = appendMessage("agent-thinking", "Routing to the right agent…");
+
+  try {
+    const data = await api("/chat", {
+      method: "POST",
+      body: JSON.stringify({ message, agent_id: agentId, conversation_id: CONVERSATION_ID }),
+    });
+    CONVERSATION_ID = data.conversation_id;
+    thinkingEl.remove();
+    appendMessage("agent", data.answer, data.agent, data.sources);
+    loadDashboard();
+  } catch (err) {
+    thinkingEl.remove();
+    appendMessage("agent", `⚠️ ${err.message}`, { name: "System", icon: "⚠️", color: "#B91C1C" });
+  }
+}
+
+function appendMessage(role, text, agent = null, sources = []) {
+  const chatWindow = document.getElementById("chat-window");
+  const div = document.createElement("div");
+
+  if (role === "user") {
+    div.className = "msg msg-user";
+    div.textContent = text;
+  } else if (role === "agent-thinking") {
+    div.className = "msg msg-agent";
+    div.style.opacity = "0.6";
+    div.textContent = text;
+  } else {
+    div.className = "msg msg-agent";
+    const label = document.createElement("div");
+    label.className = "msg-agent-label";
+    label.style.color = agent?.color || "#333";
+    label.textContent = `${agent?.icon || ""} ${agent?.name || "Agent"}`;
+    div.appendChild(label);
+    const body = document.createElement("div");
+    body.textContent = text;
+    div.appendChild(body);
+    if (sources && sources.length) {
+      const src = document.createElement("div");
+      src.className = "msg-sources";
+      src.textContent = "Sources: " + sources.map((s) => s.filename).join(", ");
+      div.appendChild(src);
+    }
+  }
+  chatWindow.appendChild(div);
+  chatWindow.scrollTop = chatWindow.scrollHeight;
+  return div;
+}
+
+// ---------- documents ----------
+async function loadDocuments() {
+  const data = await api("/documents");
+  const tbody = document.querySelector("#doc-table tbody");
+  tbody.innerHTML = "";
+  data.documents.forEach((d) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${d.filename}</td><td>${d.chars.toLocaleString()} chars</td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+async function handleDocUpload(e) {
+  e.preventDefault();
+  const filename = document.getElementById("doc-name").value.trim();
+  const category = document.getElementById("doc-category").value.trim();
+  const content = document.getElementById("doc-content").value.trim();
+  if (!filename || !content) return;
+
+  await api("/documents/upload", {
+    method: "POST",
+    body: JSON.stringify({ filename, content, category }),
+  });
+
+  document.getElementById("doc-name").value = "";
+  document.getElementById("doc-content").value = "";
+  await loadDocuments();
+  await loadDashboard();
+}
+
+// ---------- admin ----------
+async function loadAdminUsers() {
+  const errEl = document.getElementById("admin-error");
+  errEl.textContent = "";
+  try {
+    const data = await api("/admin/users");
+    const tbody = document.querySelector("#user-table tbody");
+    tbody.innerHTML = "";
+    data.users.forEach((u) => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${u.username}</td><td>${u.role}</td><td>${u.department || "—"}</td>`;
+      tbody.appendChild(tr);
+    });
+  } catch (err) {
+    errEl.textContent = err.message;
+  }
+}
+
+# Copy this file to .env and fill in your key to enable live Claude responses.
+# Without this set, RAE runs fully functional in "demo mode" with mock agent replies.
+ANTHROPIC_API_KEY=
