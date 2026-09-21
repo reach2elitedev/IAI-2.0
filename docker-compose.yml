@@ -1,0 +1,15 @@
+version: "3.9"
+services:
+  rae:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    volumes:
+      - rae_data:/app/backend/data
+      - rae_docs:/app/backend/rag/documents
+
+volumes:
+  rae_data:
+  rae_docs:

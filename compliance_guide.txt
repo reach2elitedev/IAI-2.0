@@ -1,0 +1,9 @@
+RAE Corp Compliance Guide — Data and Regulatory
+
+All customer data must be classified according to the company's data classification policy: Public, Internal, Confidential, or Restricted. Restricted data (including PII and financial records) requires encryption at rest and in transit.
+
+For customers operating in regulated industries, RAE maintains SOC 2 Type II compliance and supports GDPR data subject access requests within the statutory 30-day window.
+
+Any suspected data breach must be reported to the Compliance Agent or the Compliance team within 24 hours of discovery, per the incident response policy.
+
+Vendor contracts involving data processing must include a Data Processing Addendum (DPA) reviewed by Legal before signature.

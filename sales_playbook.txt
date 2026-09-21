@@ -1,0 +1,7 @@
+RAE Corp Sales Playbook — Pipeline Stages
+
+The standard sales pipeline consists of five stages: Prospecting, Qualification, Proposal, Negotiation, and Closed Won/Lost. Deals should not remain in Qualification for more than 21 days without an update.
+
+Discounts above 15% require Sales Director approval; discounts above 30% require VP approval and Finance sign-off.
+
+Enterprise deals (contract value over $100,000 annually) automatically route to the Enterprise Sales team and require a security questionnaire to be completed before contract signature.

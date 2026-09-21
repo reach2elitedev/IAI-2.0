@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RAE — Enterprise Multi-Agent Platform</title>
+<link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+
+<!-- ============ LOGIN SCREEN ============ -->
+<div id="login-screen" class="login-screen">
+  <div class="login-card">
+    <div class="login-mark">RAE</div>
+    <p class="login-tag">Resource Allocation Engine — enterprise multi-agent workspace</p>
+    <form id="login-form">
+      <label>Username
+        <input type="text" id="login-username" value="demo" required>
+      </label>
+      <label>Password
+        <input type="password" id="login-password" value="demo123" required>
+      </label>
+      <button type="submit" class="btn-primary">Sign in</button>
+      <p class="login-hint">Demo accounts — admin / admin123 &nbsp;·&nbsp; demo / demo123</p>
+      <p id="login-error" class="login-error"></p>
+    </form>
+  </div>
+</div>
+
+<!-- ============ APP SHELL ============ -->
+<div id="app" class="app hidden">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark">RAE</span>
+    </div>
+    <nav class="nav">
+      <button class="nav-item active" data-view="dashboard">
+        <span class="nav-ico">◧</span> Dashboard
+      </button>
+      <button class="nav-item" data-view="chat">
+        <span class="nav-ico">✦</span> Agent Chat
+      </button>
+      <button class="nav-item" data-view="agents">
+        <span class="nav-ico">◎</span> Agents
+      </button>
+      <button class="nav-item" data-view="documents">
+        <span class="nav-ico">▤</span> Knowledge Base
+      </button>
+      <button class="nav-item" data-view="admin">
+        <span class="nav-ico">⚙</span> Admin
+      </button>
+    </nav>
+    <div class="sidebar-footer">
+      <div id="user-badge" class="user-badge"></div>
+      <button id="logout-btn" class="logout-btn">Sign out</button>
+    </div>
+  </aside>
+
+  <main class="main">
+
+    <!-- DASHBOARD VIEW -->
+    <section id="view-dashboard" class="view active">
+      <header class="view-header">
+        <h1>Executive Dashboard</h1>
+        <p class="view-sub">Platform-wide activity across every department agent</p>
+      </header>
+      <div class="stat-grid">
+        <div class="stat-card"><span class="stat-num" id="stat-conversations">—</span><span class="stat-label">Conversations</span></div>
+        <div class="stat-card"><span class="stat-num" id="stat-messages">—</span><span class="stat-label">Messages processed</span></div>
+        <div class="stat-card"><span class="stat-num" id="stat-documents">—</span><span class="stat-label">Documents indexed</span></div>
+        <div class="stat-card"><span class="stat-num" id="stat-agents">—</span><span class="stat-label">Agents online</span></div>
+      </div>
+      <div class="panel">
+        <h2>Agent usage</h2>
+        <div id="agent-usage-bars" class="usage-bars"></div>
+      </div>
+      <div class="panel">
+        <h2>System status</h2>
+        <div id="llm-status" class="status-line">Checking LLM connection…</div>
+      </div>
+    </section>
+
+    <!-- CHAT VIEW -->
+    <section id="view-chat" class="view">
+      <header class="view-header">
+        <h1>Agent Chat</h1>
+        <p class="view-sub">Ask anything — RAE routes your question to the right specialist agent automatically</p>
+      </header>
+      <div class="chat-layout">
+        <div class="chat-agent-picker">
+          <label for="agent-select">Route to</label>
+          <select id="agent-select">
+            <option value="">Auto-select agent</option>
+          </select>
+        </div>
+        <div id="chat-window" class="chat-window">
+          <div class="chat-empty">Start a conversation — try "What's our parental leave policy?" or "Summarize the sales pipeline stages."</div>
+        </div>
+        <form id="chat-form" class="chat-input-row">
+          <input type="text" id="chat-input" placeholder="Message an agent…" autocomplete="off" required>
+          <button type="submit" class="btn-primary">Send</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- AGENTS VIEW -->
+    <section id="view-agents" class="view">
+      <header class="view-header">
+        <h1>Agent Directory</h1>
+        <p class="view-sub">Twelve specialist agents, each scoped to a department</p>
+      </header>
+      <div id="agent-grid" class="agent-grid"></div>
+    </section>
+
+    <!-- DOCUMENTS VIEW -->
+    <section id="view-documents" class="view">
+      <header class="view-header">
+        <h1>Knowledge Base</h1>
+        <p class="view-sub">Documents your agents retrieve from when answering (RAG)</p>
+      </header>
+      <div class="panel">
+        <h2>Add a document</h2>
+        <form id="doc-form" class="doc-form">
+          <input type="text" id="doc-name" placeholder="File name, e.g. vendor-terms.txt" required>
+          <input type="text" id="doc-category" placeholder="Category, e.g. Legal" value="General">
+          <textarea id="doc-content" placeholder="Paste document text here…" rows="4" required></textarea>
+          <button type="submit" class="btn-primary">Index document</button>
+        </form>
+      </div>
+      <div class="panel">
+        <h2>Indexed documents</h2>
+        <table class="doc-table" id="doc-table">
+          <thead><tr><th>File</th><th>Size</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ADMIN VIEW -->
+    <section id="view-admin" class="view">
+      <header class="view-header">
+        <h1>Admin Panel</h1>
+        <p class="view-sub">User management and platform configuration (admin role required)</p>
+      </header>
+      <div class="panel">
+        <h2>Users</h2>
+        <table class="doc-table" id="user-table">
+          <thead><tr><th>Username</th><th>Role</th><th>Department</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p id="admin-error" class="login-error"></p>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<script src="/static/js/app.js"></script>
+</body>
+</html>
